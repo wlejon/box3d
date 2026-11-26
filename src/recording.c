@@ -324,7 +324,7 @@ _Static_assert( sizeof( void* ) != 8 || sizeof( b3FilterJointDef ) == 112,
 				"b3FilterJointDef changed: update b3RecW_FILTERJOINTDEF and its reader together" );
 _Static_assert( sizeof( void* ) != 8 || sizeof( b3MotorJointDef ) == 168,
 				"b3MotorJointDef changed: update b3RecW_MOTORJOINTDEF and its reader together" );
-_Static_assert( sizeof( void* ) != 8 || sizeof( b3PrismaticJointDef ) == 152,
+_Static_assert( sizeof( void* ) != 8 || sizeof( b3PrismaticJointDef ) == 160,
 				"b3PrismaticJointDef changed: update b3RecW_PRISMATICJOINTDEF and its reader together" );
 _Static_assert( sizeof( void* ) != 8 || sizeof( b3RevoluteJointDef ) == 160,
 				"b3RevoluteJointDef changed: update b3RecW_REVOLUTEJOINTDEF and its reader together" );
@@ -483,6 +483,7 @@ void b3RecW_PRISMATICJOINTDEF( b3RecBuffer* buf, b3PrismaticJointDef v )
 	b3RecW_BOOL( buf, v.enableSpring );
 	b3RecW_F32( buf, v.hertz );
 	b3RecW_F32( buf, v.dampingRatio );
+	b3RecW_F32( buf, v.maxSpringForce );
 	b3RecW_F32( buf, v.targetTranslation );
 	b3RecW_BOOL( buf, v.enableLimit );
 	b3RecW_F32( buf, v.lowerTranslation );

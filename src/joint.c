@@ -798,6 +798,7 @@ b3JointId b3CreatePrismaticJoint( b3WorldId worldId, const b3PrismaticJointDef* 
 	B3_CHECK_INPUT_RETURN( b3IsValidJointDef( &def->base ), (b3JointId){ 0 } );
 	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->hertz ), (b3JointId){ 0 } );
 	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->dampingRatio ), (b3JointId){ 0 } );
+	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->maxSpringForce ) && def->maxSpringForce >= 0.0f, (b3JointId){ 0 } );
 	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->targetTranslation ), (b3JointId){ 0 } );
 	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->lowerTranslation ), (b3JointId){ 0 } );
 	B3_CHECK_INPUT_RETURN( b3IsValidFloat( def->upperTranslation ), (b3JointId){ 0 } );
@@ -818,6 +819,7 @@ b3JointId b3CreatePrismaticJoint( b3WorldId worldId, const b3PrismaticJointDef* 
 	joint->prismaticJoint = (b3PrismaticJoint){ 0 };
 	joint->prismaticJoint.hertz = def->hertz;
 	joint->prismaticJoint.dampingRatio = def->dampingRatio;
+	joint->prismaticJoint.maxSpringForce = def->maxSpringForce;
 	joint->prismaticJoint.targetTranslation = def->targetTranslation;
 	joint->prismaticJoint.lowerTranslation = def->lowerTranslation;
 	joint->prismaticJoint.upperTranslation = def->upperTranslation;

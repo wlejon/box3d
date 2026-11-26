@@ -966,6 +966,9 @@ typedef struct b3PrismaticJointDef
 	/// The spring damping ratio, non-dimensional
 	float dampingRatio;
 
+	/// Maximum spring force in newtons (0 = unclamped)
+	float maxSpringForce;
+
 	/// The target translation for the joint in meters. The spring-damper will drive
 	/// to this translation.
 	float targetTranslation;
