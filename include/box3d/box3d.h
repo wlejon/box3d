@@ -1803,6 +1803,12 @@ B3_API void b3SphericalJoint_SetMaxMotorTorque( b3JointId jointId, float torque 
 /// Get the spherical joint maximum motor torque, usually in newton-meters
 B3_API float b3SphericalJoint_GetMaxMotorTorque( b3JointId jointId );
 
+/// Set the most torque the spherical joint's spring gives, usually in newton-meters (0: any)
+B3_API void b3SphericalJoint_SetMaxSpringTorque( b3JointId jointId, float torque );
+
+/// Get the most torque the spherical joint's spring gives, usually in newton-meters (0: any)
+B3_API float b3SphericalJoint_GetMaxSpringTorque( b3JointId jointId );
+
 /**@}*/ // spherical_joint
 
 /**

@@ -252,6 +252,22 @@ float b3SphericalJoint_GetMaxMotorTorque( b3JointId jointId )
 	return base->sphericalJoint.maxMotorTorque;
 }
 
+void b3SphericalJoint_SetMaxSpringTorque( b3JointId jointId, float torque )
+{
+	B3_CHECK_INPUT( b3IsValidFloat( torque ) && torque >= 0.0f );
+
+	b3World* world = b3GetWorld( jointId.world0 );
+	B3_REC( world, SphericalJointSetMaxSpringTorque, jointId, torque );
+	b3JointSim* base = b3GetJointSimCheckType( jointId, b3_sphericalJoint );
+	base->sphericalJoint.maxSpringTorque = torque;
+}
+
+float b3SphericalJoint_GetMaxSpringTorque( b3JointId jointId )
+{
+	b3JointSim* base = b3GetJointSimCheckType( jointId, b3_sphericalJoint );
+	return base->sphericalJoint.maxSpringTorque;
+}
+
 b3Vec3 b3SphericalJoint_GetMotorTorque( b3JointId jointId )
 {
 	b3World* world = b3GetWorld( jointId.world0 );
@@ -479,6 +495,18 @@ void b3SolveSphericalJoint( b3JointSim* base, b3StepContext* context, bool useBi
 
 			b3Vec3 impulse = b3MulSub( b3MulSV( -massScale, b3MulMV( joint->rotationMass, b3Add( cdot, bias ) ) ),
 									   impulseScale, joint->springImpulse );
+			if ( joint->maxSpringTorque > 0.0f )
+			{
+				// The spring's torque is capped: its accumulated impulse no longer than the cap.
+				b3Vec3 newImpulse = b3Add( joint->springImpulse, impulse );
+				float length = b3Length( newImpulse );
+				float maxImpulse = joint->maxSpringTorque * context->h;
+				if ( length > maxImpulse )
+				{
+					newImpulse = b3MulSV( maxImpulse / length, newImpulse );
+				}
+				impulse = b3Sub( newImpulse, joint->springImpulse );
+			}
 			joint->springImpulse = b3Add( joint->springImpulse, impulse );
 
 			cdot = b3Add( cdot, b3MulMV( invInertiaSum, impulse ) );
