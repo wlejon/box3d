@@ -733,6 +733,11 @@ static void b3DesShapes( b3SnapReader* r, b3World* world, b3RecReader* rdr )
 		}
 
 		int geoKind = b3SnapR_I32( r );
+		if ( !r->ok || (b3ShapeType)geoKind != dst->type )
+		{
+			r->ok = false;
+			break;
+		}
 
 		// Geometry
 		switch ( (b3ShapeType)geoKind )

@@ -148,10 +148,40 @@ static void b3MarkGridBoundary( uint8_t* vertexFlags, int index1, int index2 )
 
 b3HeightFieldData* b3CreateHeightField( const b3HeightFieldDef* data )
 {
+	if ( data == NULL || data->heights == NULL )
+	{
+		return NULL;
+	}
+
 	int columnCount = data->countX;
 	int rowCount = data->countZ;
+	if ( columnCount < 2 || rowCount < 2 )
+	{
+		return NULL;
+	}
+	if ( !b3IsValidVec3( data->scale ) || data->scale.x <= 0.0f || data->scale.z <= 0.0f )
+	{
+		return NULL;
+	}
+	if ( !b3IsValidFloat( data->globalMinimumHeight ) || !b3IsValidFloat( data->globalMaximumHeight ) ||
+		 data->globalMinimumHeight > data->globalMaximumHeight )
+	{
+		return NULL;
+	}
+	int64_t heightCount64 = (int64_t)columnCount * (int64_t)rowCount;
+	if ( heightCount64 < 4 || heightCount64 > INT32_MAX / 8 )
+	{
+		return NULL;
+	}
 
-	int heightCount = columnCount * rowCount;
+	int heightCount = (int)heightCount64;
+	for ( int i = 0; i < heightCount; ++i )
+	{
+		if ( !b3IsValidFloat( data->heights[i] ) )
+		{
+			return NULL;
+		}
+	}
 	B3_ASSERT( heightCount >= 4 );
 
 	int cellCount = ( columnCount - 1 ) * ( rowCount - 1 );
@@ -893,6 +923,12 @@ b3CastOutput b3ShapeCastHeightField( const b3HeightFieldData* heightField, const
 	// Shift the end as well
 	clampedEnd = b3Add( clampedStart, clampedDelta );
 
+	if ( !b3IsValidVec3( scale ) || scale.x <= 0.0f || scale.z <= 0.0f ||
+		 heightField->columnCount < 2 || heightField->rowCount < 2 )
+	{
+		return result;
+	}
+
 	// Row and column range for the shape cast
 	int columnStart = (int)floorf( clampedStart.x / scale.x );
 	int columnEnd = (int)floorf( clampedEnd.x / scale.x );
@@ -1265,6 +1301,11 @@ bool b3OverlapHeightField( const b3HeightFieldData* shape, b3Transform shapeTran
 	b3AABB aabb = b3ComputeProxyAABB( &localProxy );
 
 	b3Vec3 scale = shape->scale;
+	if ( !b3IsValidVec3( scale ) || scale.x <= 0.0f || scale.z <= 0.0f ||
+		 shape->columnCount < 2 || shape->rowCount < 2 )
+	{
+		return false;
+	}
 	int minRow = (int)floorf( aabb.lowerBound.z / scale.z );
 	int maxRow = (int)floorf( aabb.upperBound.z / scale.z );
 	int minCol = (int)floorf( aabb.lowerBound.x / scale.x );
