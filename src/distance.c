@@ -712,6 +712,13 @@ static void b3ComputeWitnessPoints( const b3Simplex* simplex, b3Vec3* vertexA, b
 
 b3DistanceOutput b3ShapeDistance( const b3DistanceInput* input, b3SimplexCache* cache, b3Simplex* simplexes, int simplexCapacity )
 {
+	b3DistanceOutput distanceOutput = { 0 };
+	if ( input == NULL || cache == NULL || input->proxyA.count <= 0 || input->proxyB.count <= 0 ||
+		 input->proxyA.points == NULL || input->proxyB.points == NULL || b3IsValidTransform( input->transform ) == false )
+	{
+		return distanceOutput;
+	}
+
 	// The query runs in frame A using the relative pose of B in A.
 	b3Transform xf = input->transform;
 
@@ -724,6 +731,10 @@ b3DistanceOutput b3ShapeDistance( const b3DistanceInput* input, b3SimplexCache* 
 
 	// Compute initial simplex from cache
 	B3_ASSERT( cache->count <= B3_MAX_SIMPLEX_VERTICES );
+	if ( cache->count > B3_MAX_SIMPLEX_VERTICES )
+	{
+		cache->count = 0;
+	}
 
 	b3Simplex simplex = { 0 };
 	b3SimplexVertex* vs = simplex.vertices;
@@ -736,6 +747,11 @@ b3DistanceOutput b3ShapeDistance( const b3DistanceInput* input, b3SimplexCache* 
 
 		B3_ASSERT( 0 <= index1 && index1 < proxyA->count );
 		B3_ASSERT( 0 <= index2 && index2 < proxyB->count );
+		if ( index1 < 0 || index1 >= proxyA->count || index2 < 0 || index2 >= proxyB->count )
+		{
+			simplex.count = 0;
+			break;
+		}
 
 		b3Vec3 vertex1 = proxyA->points[index1];
 		b3Vec3 vertex2 = b3Add( b3MulMV( m, proxyB->points[index2] ), xf.p );
@@ -787,8 +803,6 @@ b3DistanceOutput b3ShapeDistance( const b3DistanceInput* input, b3SimplexCache* 
 		simplexIndex += 1;
 	}
 
-	b3DistanceOutput distanceOutput = { 0 };
-
 	// Keep track of squared distance
 	float distanceSq = FLT_MAX;
 
@@ -827,8 +841,14 @@ b3DistanceOutput b3ShapeDistance( const b3DistanceInput* input, b3SimplexCache* 
 		if ( solved == false )
 		{
 			// No progress - reconstruct last simplex
-			B3_ASSERT( backup.count != 0 );
-			simplex = backup;
+			if ( backup.count != 0 )
+			{
+				simplex = backup;
+			}
+			else
+			{
+				return distanceOutput;
+			}
 			break;
 		}
 
@@ -886,11 +906,17 @@ b3DistanceOutput b3ShapeDistance( const b3DistanceInput* input, b3SimplexCache* 
 
 		distanceSq = b3Dot( closestPoint, closestPoint );
 
-		if ( distanceSq >= oldDistanceSq )
+		if ( b3IsValidFloat( distanceSq ) == false || distanceSq >= oldDistanceSq )
 		{
 			// No progress - reconstruct last simplex
-			B3_ASSERT( backup.count != 0 );
-			simplex = backup;
+			if ( backup.count != 0 )
+			{
+				simplex = backup;
+			}
+			else if ( b3IsValidFloat( distanceSq ) == false )
+			{
+				return distanceOutput;
+			}
 			break;
 		}
 
@@ -939,7 +965,8 @@ b3DistanceOutput b3ShapeDistance( const b3DistanceInput* input, b3SimplexCache* 
 				break;
 		}
 
-		if ( b3LengthSquared( searchDirection ) < 1000.0f * FLT_MIN )
+		float searchLenSq = b3LengthSquared( searchDirection );
+		if ( b3IsValidFloat( searchLenSq ) == false || searchLenSq < 1000.0f * FLT_MIN )
 		{
 			// The origin is probably contained by a line segment or triangle.
 			// Thus the shapes are overlapped.

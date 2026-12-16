@@ -1113,9 +1113,22 @@ static void b3PrepareStepContext( b3World* world, b3StepContext* context )
 
 	if ( timeStep > 0.0f )
 	{
-		context->inv_dt = 1.0f / timeStep;
-		context->h = timeStep / context->subStepCount;
-		context->inv_h = context->subStepCount * context->inv_dt;
+		float inv_dt = 1.0f / timeStep;
+		float h = timeStep / context->subStepCount;
+		float inv_h = context->subStepCount * inv_dt;
+		if ( b3IsValidFloat( inv_dt ) && b3IsValidFloat( h ) && b3IsValidFloat( inv_h ) )
+		{
+			context->inv_dt = inv_dt;
+			context->h = h;
+			context->inv_h = inv_h;
+		}
+		else
+		{
+			context->dt = 0.0f;
+			context->inv_dt = 0.0f;
+			context->h = 0.0f;
+			context->inv_h = 0.0f;
+		}
 	}
 	else
 	{
@@ -1497,7 +1510,7 @@ static void b3RunTaskBatch( b3StepDriver* driver, b3TaskBatch batch )
 
 void b3World_Step( b3WorldId worldId, float timeStep, int subStepCount )
 {
-	B3_CHECK_INPUT( b3IsValidFloat( timeStep ) );
+	B3_CHECK_INPUT( b3IsValidFloat( timeStep ) && timeStep >= 0.0f );
 
 	b3World* world = b3GetUnlockedWorldFromId( worldId );
 	if ( world == NULL )
@@ -1595,7 +1608,7 @@ void b3World_Step( b3WorldId worldId, float timeStep, int subStepCount )
 
 b3TaskBatch b3World_BeginStep( b3WorldId worldId, float timeStep, int subStepCount )
 {
-	B3_CHECK_INPUT_RETURN( b3IsValidFloat( timeStep ), (b3TaskBatch){ 0 } );
+	B3_CHECK_INPUT_RETURN( b3IsValidFloat( timeStep ) && timeStep >= 0.0f, (b3TaskBatch){ 0 } );
 
 	b3World* world = b3GetWorldFromId( worldId );
 	B3_ASSERT( world->locked == false );

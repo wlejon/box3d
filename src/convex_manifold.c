@@ -375,7 +375,10 @@ void b3CollideHullAndSphere( b3LocalManifold* manifold, int capacity, const b3Hu
 				bestDistance = distance;
 			}
 		}
-		B3_ASSERT( bestIndex >= 0 );
+		if ( bestIndex < 0 )
+		{
+			return;
+		}
 
 		b3Vec3 normal = planes[bestIndex].normal;
 

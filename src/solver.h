@@ -338,7 +338,7 @@ void b3EndBullets( b3World* world, b3StepContext* stepContext );
 
 static inline b3Softness b3MakeSoft( float hertz, float zeta, float h )
 {
-	if ( hertz == 0.0f )
+	if ( hertz <= 0.0f || h <= 0.0f )
 	{
 		return B3_LITERAL( b3Softness ){
 			.biasRate = 0.0f,
@@ -350,6 +350,19 @@ static inline b3Softness b3MakeSoft( float hertz, float zeta, float h )
 	float omega = 2.0f * B3_PI * hertz;
 	float a1 = 2.0f * zeta + h * omega;
 	float a2 = h * omega * a1;
+	if ( b3AbsFloat( a1 ) <= FLT_MIN || b3AbsFloat( a2 ) > FLT_MAX || !( a2 >= 0.0f ) )
+	{
+		float bias = ( b3AbsFloat( a1 ) > FLT_MIN && b3AbsFloat( omega / a1 ) <= FLT_MAX ) ? ( omega / a1 ) : ( 1.0f / h );
+		if ( b3AbsFloat( bias ) > FLT_MAX || !( bias >= 0.0f ) )
+		{
+			bias = 0.0f;
+		}
+		return B3_LITERAL( b3Softness ){
+			.biasRate = bias,
+			.massScale = 1.0f,
+			.impulseScale = 0.0f,
+		};
+	}
 	float a3 = 1.0f / ( 1.0f + a2 );
 
 	// bias = w / (2 * z + hw)
