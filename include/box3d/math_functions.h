@@ -898,15 +898,20 @@ B3_INLINE b3Matrix3 b3Transpose( b3Matrix3 m )
 B3_INLINE b3Matrix3 b3InvertMatrix( b3Matrix3 m )
 {
 	float det = b3Det( m );
-	if ( b3AbsFloat( det ) > 1000.0f * FLT_MIN )
+	float absDet = b3AbsFloat( det );
+	if ( absDet > 1000.0f * FLT_MIN && absDet <= FLT_MAX )
 	{
 		float invDet = 1.0f / det;
 		b3Matrix3 out;
 		out.cx = b3MulSV( invDet, b3Cross( m.cy, m.cz ) );
 		out.cy = b3MulSV( invDet, b3Cross( m.cz, m.cx ) );
 		out.cz = b3MulSV( invDet, b3Cross( m.cx, m.cy ) );
-
-		return b3Transpose( out );
+		if ( b3AbsFloat( out.cx.x ) <= FLT_MAX && b3AbsFloat( out.cx.y ) <= FLT_MAX && b3AbsFloat( out.cx.z ) <= FLT_MAX &&
+			 b3AbsFloat( out.cy.x ) <= FLT_MAX && b3AbsFloat( out.cy.y ) <= FLT_MAX && b3AbsFloat( out.cy.z ) <= FLT_MAX &&
+			 b3AbsFloat( out.cz.x ) <= FLT_MAX && b3AbsFloat( out.cz.y ) <= FLT_MAX && b3AbsFloat( out.cz.z ) <= FLT_MAX )
+		{
+			return b3Transpose( out );
+		}
 	}
 
 	return b3Mat3_zero;
@@ -917,7 +922,8 @@ B3_INLINE b3Matrix3 b3InvertMatrix( b3Matrix3 m )
 B3_FORCE_INLINE b3Vec3 b3Solve3( b3Matrix3 m, b3Vec3 a )
 {
 	float det = b3Det( m );
-	if ( b3AbsFloat( det ) > 1000.0f * FLT_MIN )
+	float absDet = b3AbsFloat( det );
+	if ( absDet > 1000.0f * FLT_MIN && absDet <= FLT_MAX )
 	{
 		float invDet = 1.0f / det;
 		b3Matrix3 s;
@@ -931,7 +937,10 @@ B3_FORCE_INLINE b3Vec3 b3Solve3( b3Matrix3 m, b3Vec3 a )
 			invDet * b3Dot( s.cz, a ),
 		};
 
-		return b;
+		if ( b3AbsFloat( b.x ) <= FLT_MAX && b3AbsFloat( b.y ) <= FLT_MAX && b3AbsFloat( b.z ) <= FLT_MAX )
+		{
+			return b;
+		}
 	}
 
 	return b3Vec3_zero;
@@ -941,14 +950,20 @@ B3_FORCE_INLINE b3Vec3 b3Solve3( b3Matrix3 m, b3Vec3 a )
 B3_INLINE b3Matrix3 b3InvertT( b3Matrix3 m )
 {
 	float det = b3Det( m );
-	if ( b3AbsFloat( det ) > 1000.0f * FLT_MIN )
+	float absDet = b3AbsFloat( det );
+	if ( absDet > 1000.0f * FLT_MIN && absDet <= FLT_MAX )
 	{
 		float invDet = 1.0f / det;
 		b3Matrix3 out;
 		out.cx = b3MulSV( invDet, b3Cross( m.cy, m.cz ) );
 		out.cy = b3MulSV( invDet, b3Cross( m.cz, m.cx ) );
 		out.cz = b3MulSV( invDet, b3Cross( m.cx, m.cy ) );
-		return out;
+		if ( b3AbsFloat( out.cx.x ) <= FLT_MAX && b3AbsFloat( out.cx.y ) <= FLT_MAX && b3AbsFloat( out.cx.z ) <= FLT_MAX &&
+			 b3AbsFloat( out.cy.x ) <= FLT_MAX && b3AbsFloat( out.cy.y ) <= FLT_MAX && b3AbsFloat( out.cy.z ) <= FLT_MAX &&
+			 b3AbsFloat( out.cz.x ) <= FLT_MAX && b3AbsFloat( out.cz.y ) <= FLT_MAX && b3AbsFloat( out.cz.z ) <= FLT_MAX )
+		{
+			return out;
+		}
 	}
 
 	return b3Mat3_zero;

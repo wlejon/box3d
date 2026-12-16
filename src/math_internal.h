@@ -356,13 +356,17 @@ static inline b3Matrix2 b3Invert2( b3Matrix2 m )
 static inline b3Vec2 b3Solve2( b3Matrix2 m, b3Vec2 b )
 {
 	float det = b3Det2( m );
-	if ( det > 1000.0f * FLT_MIN )
+	if ( det > 1000.0f * FLT_MIN && det <= FLT_MAX )
 	{
 		float invDet = 1.0f / det;
-		return B3_LITERAL( b3Vec2 ){
+		b3Vec2 out = {
 			invDet * m.cy.y * b.x - invDet * m.cy.x * b.y,
 			-invDet * m.cx.y * b.x + invDet * m.cx.x * b.y,
 		};
+		if ( b3AbsFloat( out.x ) <= FLT_MAX && b3AbsFloat( out.y ) <= FLT_MAX )
+		{
+			return out;
+		}
 	}
 
 	return B3_LITERAL( b3Vec2 ){ 0.0f, 0.0f };

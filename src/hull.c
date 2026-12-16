@@ -634,7 +634,7 @@ static bool b3CheckConsistency( const b3QHFace* face )
 	return true;
 }
 
-static void b3HullBuilder_ComputeTolerance( b3HullBuilder* b, int pointCount, const b3Vec3* points )
+static bool b3HullBuilder_ComputeTolerance( b3HullBuilder* b, int pointCount, const b3Vec3* points )
 {
 	b3AABB bounds = b3BuildBounds( pointCount, points );
 	b3Vec3 maxAbs = b3Max( b3Abs( bounds.lowerBound ), b3Abs( bounds.upperBound ) );
@@ -648,7 +648,12 @@ static void b3HullBuilder_ComputeTolerance( b3HullBuilder* b, int pointCount, co
 	b->tolerance = tolerance;
 	b->minRadius = 4.0f * b->tolerance;
 	b->minOutside = 2.0f * b->minRadius;
+	if ( b3IsValidFloat( b->minOutside ) == false )
+	{
+		return false;
+	}
 	B3_ASSERT( b->minRadius < b->minOutside + 3.0f * FLT_EPSILON );
+	return true;
 }
 
 static bool b3HullBuilder_BuildInitialHull( b3HullBuilder* b, int pointCount, const b3Vec3* points )
@@ -1533,10 +1538,18 @@ static bool b3HullBuilder_Construct( b3HullBuilder* b, const b3Vec3* points, int
 
 	for ( int i = 0; i < pointCount; ++i )
 	{
-		shiftedPoints[i] = b3Sub( points[i], origin );
+		b3Vec3 shifted = b3Sub( points[i], origin );
+		if ( b3IsValidVec3( shifted ) == false )
+		{
+			return false;
+		}
+		shiftedPoints[i] = shifted;
 	}
 
-	b3HullBuilder_ComputeTolerance( b, pointCount, shiftedPoints );
+	if ( b3HullBuilder_ComputeTolerance( b, pointCount, shiftedPoints ) == false )
+	{
+		return false;
+	}
 	bool haveInitialHull = b3HullBuilder_BuildInitialHull( b, pointCount, shiftedPoints );
 	if ( haveInitialHull == false )
 	{
@@ -1789,6 +1802,11 @@ int b3FindHullSupportVertex( const b3HullData* hull, b3Vec3 direction )
 		}
 	}
 
+	if ( bestIndex == B3_NULL_INDEX )
+	{
+		return 0;
+	}
+
 	B3_ASSERT( 0 <= bestIndex && bestIndex < vertexCount );
 	return bestIndex;
 }
@@ -1934,9 +1952,10 @@ bool b3IsValidHull( const b3HullData* hull )
 
 b3HullData* b3CreateCylinder( float height, float radius, float yOffset, int sides )
 {
-	B3_ASSERT( height > 0.0f );
-	B3_ASSERT( radius > 0.0f );
-	B3_ASSERT( 3 <= sides && sides <= 32 );
+	B3_CHECK_INPUT_RETURN( b3IsValidFloat( height ) && height > 0.0f, NULL );
+	B3_CHECK_INPUT_RETURN( b3IsValidFloat( radius ) && radius > 0.0f, NULL );
+	B3_CHECK_INPUT_RETURN( b3IsValidFloat( yOffset ), NULL );
+	B3_CHECK_INPUT_RETURN( 3 <= sides && sides <= 32, NULL );
 
 	int pointCount = 2 * sides;
 	b3Vec3* points = (b3Vec3*)b3Alloc( pointCount * sizeof( b3Vec3 ) );
@@ -1957,9 +1976,12 @@ b3HullData* b3CreateCylinder( float height, float radius, float yOffset, int sid
 	}
 
 	b3HullData* hull = b3CreateHull( points, pointCount, pointCount );
-	B3_ASSERT( hull->vertexCount == pointCount );
-	B3_ASSERT( hull->edgeCount == 6 * sides );
-	B3_ASSERT( hull->faceCount == sides + 2 );
+	if ( hull != NULL )
+	{
+		B3_ASSERT( hull->vertexCount == pointCount );
+		B3_ASSERT( hull->edgeCount == 6 * sides );
+		B3_ASSERT( hull->faceCount == sides + 2 );
+	}
 
 	b3Free( points, pointCount * sizeof( b3Vec3 ) );
 
@@ -1968,10 +1990,10 @@ b3HullData* b3CreateCylinder( float height, float radius, float yOffset, int sid
 
 b3HullData* b3CreateCone( float height, float radius1, float radius2, int slices )
 {
-	B3_ASSERT( height > 0.0f );
-	B3_ASSERT( radius1 > 0.0f );
-	B3_ASSERT( radius2 > 0.0f );
-	B3_ASSERT( 4 <= slices && slices <= 32 );
+	B3_CHECK_INPUT_RETURN( b3IsValidFloat( height ) && height > 0.0f, NULL );
+	B3_CHECK_INPUT_RETURN( b3IsValidFloat( radius1 ) && radius1 > 0.0f, NULL );
+	B3_CHECK_INPUT_RETURN( b3IsValidFloat( radius2 ) && radius2 > 0.0f, NULL );
+	B3_CHECK_INPUT_RETURN( 4 <= slices && slices <= 32, NULL );
 
 	int pointCount = 2 * slices;
 	b3Vec3* points = (b3Vec3*)b3Alloc( pointCount * sizeof( b3Vec3 ) );
@@ -1992,9 +2014,12 @@ b3HullData* b3CreateCone( float height, float radius1, float radius2, int slices
 	}
 
 	b3HullData* hull = b3CreateHull( points, pointCount, pointCount );
-	B3_ASSERT( hull->vertexCount == pointCount );
-	B3_ASSERT( hull->edgeCount == 6 * slices );
-	B3_ASSERT( hull->faceCount == slices + 2 );
+	if ( hull != NULL )
+	{
+		B3_ASSERT( hull->vertexCount == pointCount );
+		B3_ASSERT( hull->edgeCount == 6 * slices );
+		B3_ASSERT( hull->faceCount == slices + 2 );
+	}
 
 	b3Free( points, pointCount * sizeof( b3Vec3 ) );
 
@@ -2206,22 +2231,27 @@ static bool b3UpdateHullBulkProperties( b3HullData* hull )
 	hull->surfaceArea = 0.5f * area;
 	hull->innerRadius = radius;
 
-	if ( mass <= 0.0f )
+	if ( b3IsValidFloat( mass ) == false || mass <= 0.0f )
 	{
 		return false;
 	}
 
-	if ( volume <= 0.0f )
+	if ( b3IsValidFloat( volume ) == false || volume <= 0.0f )
 	{
 		return false;
 	}
 
-	if ( area <= 0.0f )
+	if ( b3IsValidFloat( area ) == false || area <= 0.0f )
 	{
 		return false;
 	}
 
-	if ( radius <= 0.0f )
+	if ( b3IsValidFloat( radius ) == false || radius <= 0.0f || radius >= FLT_MAX )
+	{
+		return false;
+	}
+
+	if ( b3IsValidVec3( center ) == false || b3IsValidMatrix3( centralInertia ) == false )
 	{
 		return false;
 	}
@@ -2231,9 +2261,17 @@ static bool b3UpdateHullBulkProperties( b3HullData* hull )
 
 b3HullData* b3CreateHull( const b3Vec3* points, int pointCount, int maxVertexCount )
 {
-	if ( pointCount < 4 )
+	if ( points == NULL || pointCount < 4 || pointCount > ( INT32_MAX / 2 ) )
 	{
 		return NULL;
+	}
+
+	for ( int i = 0; i < pointCount; ++i )
+	{
+		if ( b3IsValidVec3( points[i] ) == false )
+		{
+			return NULL;
+		}
 	}
 
 	b3Vec3 origin = points[0];
@@ -2521,7 +2559,8 @@ size_t b3HullMapByteCount( b3HullMap* map )
 
 b3HullData* b3CloneAndTransformHull( const b3HullData* original, b3Transform transform, b3Vec3 scale )
 {
-	if ( original == NULL || b3IsValidHull( original ) == false )
+	if ( original == NULL || b3IsValidHull( original ) == false || b3IsValidTransform( transform ) == false ||
+		 b3IsValidVec3( scale ) == false )
 	{
 		return NULL;
 	}
@@ -2604,6 +2643,11 @@ b3HullData* b3CloneAndTransformHull( const b3HullData* original, b3Transform tra
 	for ( int i = 0; i < vertexCount; ++i )
 	{
 		b3Vec3 p = b3Add( b3MulMV( matrix, b3Mul( safeScale, points[i] ) ), transform.p );
+		if ( b3IsValidVec3( p ) == false )
+		{
+			b3Free( hull, original->byteCount );
+			return NULL;
+		}
 		points[i] = p;
 		vx[i] = p.x;
 		vy[i] = p.y;
@@ -2663,7 +2707,11 @@ b3HullData* b3CloneAndTransformHull( const b3HullData* original, b3Transform tra
 		centroid = b3Add( centroid, origin );
 
 		float area = b3Length( normal );
-		B3_ASSERT( area > 0.0f );
+		if ( b3IsValidFloat( area ) == false || area <= 0.0f )
+		{
+			b3Free( hull, original->byteCount );
+			return NULL;
+		}
 		normal = b3MulSV( 1.0f / area, normal );
 
 		planes[i] = b3MakePlaneFromNormalAndPoint( normal, centroid );

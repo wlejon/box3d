@@ -2,6 +2,7 @@
 
 set(BOX3D_TEST_FILES
     main.c
+    test_adversarial.c
 	test_allocator.c
     test_bitset.c
 	test_body.c

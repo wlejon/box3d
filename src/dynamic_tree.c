@@ -351,16 +351,14 @@ static int b3FindBestSibling( const b3DynamicTree* tree, b3AABB boxD )
 		}
 
 		// Can the cost possibly be decreased?
-		if ( bestCost <= lowerCost1 && bestCost <= lowerCost2 )
+		if ( !( lowerCost1 < bestCost ) && !( lowerCost2 < bestCost ) )
 		{
 			break;
 		}
 
-		if ( lowerCost1 == lowerCost2 && leaf1 == false )
+		if ( lowerCost1 == lowerCost2 && leaf1 == false && leaf2 == false && b3IsValidFloat( lowerCost1 ) &&
+			 lowerCost1 < FLT_MAX )
 		{
-			B3_ASSERT( lowerCost1 < FLT_MAX );
-			B3_ASSERT( lowerCost2 < FLT_MAX );
-
 			// No clear choice based on lower bound surface area. This can happen when both
 			// children fully contain D. Fall back to node distance.
 			b3Vec3 d1 = b3Sub( b3AABB_Center( box1 ), centerD );
@@ -370,7 +368,19 @@ static int b3FindBestSibling( const b3DynamicTree* tree, b3AABB boxD )
 		}
 
 		// Descend
-		if ( lowerCost1 < lowerCost2 && leaf1 == false )
+		if ( leaf2 )
+		{
+			nodeIndex = child1;
+			areaBase = area1;
+			directCost = directCost1;
+		}
+		else if ( leaf1 )
+		{
+			nodeIndex = child2;
+			areaBase = area2;
+			directCost = directCost2;
+		}
+		else if ( lowerCost1 < lowerCost2 )
 		{
 			nodeIndex = child1;
 			areaBase = area1;
@@ -1719,8 +1729,10 @@ static int b3PartitionSAH( int* indices, int* binIndices, b3AABB* boxes, int cou
 	{
 		b3Vec3 c = b3AABB_Center( boxes[i] );
 		float cArray[2] = { c.x, c.y };
-		int binIndex = (int)( binCount * ( cArray[axisIndex] - minC ) * invD );
-		binIndex = b3ClampInt( binIndex, 0, B3_BIN_COUNT - 1 );
+		float rawBin = binCount * ( cArray[axisIndex] - minC ) * invD;
+		int binIndex = b3IsValidFloat( rawBin )
+						   ? (int)b3ClampFloat( rawBin, 0.0f, (float)( B3_BIN_COUNT - 1 ) )
+						   : 0;
 		binIndices[i] = binIndex;
 		bins[binIndex].count += 1;
 		bins[binIndex].aabb = b3AABB_Union( bins[binIndex].aabb, boxes[i] );

@@ -25,6 +25,7 @@
 #include <tracy/TracyC.h>
 #endif
 
+extern int AdversarialTest( void );
 extern int AllocatorTest( void );
 extern int BitTest( void );
 extern int BodyTest( void );
@@ -105,6 +106,7 @@ int main( int argc, char** argv )
 	}
 	printf( "======================================\n" );
 
+	MAYBE_RUN_TEST( AdversarialTest );
 	MAYBE_RUN_TEST( AllocatorTest );
 	MAYBE_RUN_TEST( BitTest );
 	MAYBE_RUN_TEST( BodyTest );

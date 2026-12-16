@@ -527,7 +527,7 @@ b3JointId b3CreateDistanceJoint( b3WorldId worldId, const b3DistanceJointDef* de
 	joint->distanceJoint.lowerSpringForce = def->lowerSpringForce;
 	joint->distanceJoint.upperSpringForce = def->upperSpringForce;
 	joint->distanceJoint.minLength = b3MaxFloat( def->minLength, B3_LINEAR_SLOP );
-	joint->distanceJoint.maxLength = b3MaxFloat( def->minLength, def->maxLength );
+	joint->distanceJoint.maxLength = b3MaxFloat( joint->distanceJoint.minLength, def->maxLength );
 	joint->distanceJoint.maxMotorForce = def->maxMotorForce;
 	joint->distanceJoint.motorSpeed = def->motorSpeed;
 	joint->distanceJoint.enableSpring = def->enableSpring;
