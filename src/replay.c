@@ -2587,6 +2587,207 @@ static void b3RecFreeSlots( b3RegistrySlot* slots, int slotCount )
 	b3Free( slots, (size_t)slotCount * sizeof( b3RegistrySlot ) );
 }
 
+static bool b3RecBlobRangeOk( int32_t offset, int64_t count, size_t elemSize, int minOffset, int byteCount )
+{
+	if ( offset < minOffset || offset > byteCount || count < 0 || elemSize == 0 )
+	{
+		return false;
+	}
+	return (uint64_t)count <= (uint64_t)( byteCount - offset ) / elemSize;
+}
+
+static bool b3RecValidateHull( const uint8_t* bytes, int byteCount )
+{
+	if ( bytes == NULL || byteCount < (int)sizeof( b3HullData ) )
+	{
+		return false;
+	}
+	const b3HullData* h = (const b3HullData*)bytes;
+	if ( h->version != B3_HULL_VERSION || h->byteCount != byteCount )
+	{
+		return false;
+	}
+	if ( h->vertexCount < 4 || h->edgeCount < 12 || ( h->edgeCount & 1 ) != 0 || h->faceCount < 4 )
+	{
+		return false;
+	}
+	const int minOff = (int)sizeof( b3HullData );
+	if ( !b3RecBlobRangeOk( h->vertexOffset, h->vertexCount, sizeof( b3HullVertex ), minOff, byteCount ) ||
+		 !b3RecBlobRangeOk( h->pointOffset, h->vertexCount, sizeof( b3Vec3 ), minOff, byteCount ) ||
+		 !b3RecBlobRangeOk( h->edgeOffset, h->edgeCount, sizeof( b3HullHalfEdge ), minOff, byteCount ) ||
+		 !b3RecBlobRangeOk( h->planeOffset, h->faceCount, sizeof( b3Plane ), minOff, byteCount ) ||
+		 !b3RecBlobRangeOk( h->faceOffset, h->faceCount, sizeof( b3HullFace ), minOff, byteCount ) )
+	{
+		return false;
+	}
+	if ( h->soaVertexOffset != 0 &&
+		 !b3RecBlobRangeOk( h->soaVertexOffset, (int64_t)3 * h->vertexCount, sizeof( float ), minOff, byteCount ) )
+	{
+		return false;
+	}
+	if ( h->soaNormalOffset != 0 &&
+		 !b3RecBlobRangeOk( h->soaNormalOffset, (int64_t)3 * h->faceCount, sizeof( float ), minOff, byteCount ) )
+	{
+		return false;
+	}
+	if ( h->edgeCosineOffset != 0 &&
+		 !b3RecBlobRangeOk( h->edgeCosineOffset, h->edgeCount / 2, sizeof( float ), minOff, byteCount ) )
+	{
+		return false;
+	}
+	const b3HullVertex* verts = (const b3HullVertex*)( bytes + h->vertexOffset );
+	const b3HullHalfEdge* edges = (const b3HullHalfEdge*)( bytes + h->edgeOffset );
+	const b3HullFace* faces = (const b3HullFace*)( bytes + h->faceOffset );
+	for ( int i = 0; i < h->vertexCount; ++i )
+	{
+		if ( verts[i].edge >= h->edgeCount ) return false;
+	}
+	for ( int i = 0; i < h->faceCount; ++i )
+	{
+		if ( faces[i].edge >= h->edgeCount ) return false;
+	}
+	for ( int i = 0; i < h->edgeCount; ++i )
+	{
+		if ( edges[i].origin >= h->vertexCount || edges[i].twin >= h->edgeCount ||
+			 edges[i].next >= h->edgeCount || edges[i].face >= h->faceCount )
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool b3RecValidateMesh( const uint8_t* bytes, int byteCount )
+{
+	if ( bytes == NULL || byteCount < (int)sizeof( b3MeshData ) )
+	{
+		return false;
+	}
+	const b3MeshData* m = (const b3MeshData*)bytes;
+	if ( m->version != B3_MESH_VERSION || m->byteCount != byteCount )
+	{
+		return false;
+	}
+	if ( m->nodeCount <= 0 || m->vertexCount < 3 || m->triangleCount <= 0 || m->materialCount < 0 )
+	{
+		return false;
+	}
+	const int minOff = (int)sizeof( b3MeshData );
+	if ( !b3RecBlobRangeOk( m->nodeOffset, m->nodeCount, sizeof( b3MeshNode ), minOff, byteCount ) ||
+		 !b3RecBlobRangeOk( m->vertexOffset, m->vertexCount, sizeof( b3Vec3 ), minOff, byteCount ) ||
+		 !b3RecBlobRangeOk( m->triangleOffset, m->triangleCount, sizeof( b3MeshTriangle ), minOff, byteCount ) )
+	{
+		return false;
+	}
+	if ( m->materialOffset != 0 &&
+		 !b3RecBlobRangeOk( m->materialOffset, m->triangleCount, sizeof( uint8_t ), minOff, byteCount ) )
+	{
+		return false;
+	}
+	if ( m->flagsOffset != 0 &&
+		 !b3RecBlobRangeOk( m->flagsOffset, m->triangleCount, sizeof( uint8_t ), minOff, byteCount ) )
+	{
+		return false;
+	}
+	if ( m->edgeAngleOffset != 0 &&
+		 !b3RecBlobRangeOk( m->edgeAngleOffset, (int64_t)3 * m->triangleCount, sizeof( int8_t ), minOff, byteCount ) )
+	{
+		return false;
+	}
+	if ( m->vertexFlagOffset != 0 &&
+		 !b3RecBlobRangeOk( m->vertexFlagOffset, m->vertexCount, sizeof( uint8_t ), minOff, byteCount ) )
+	{
+		return false;
+	}
+	if ( m->vertexRingOffset != 0 )
+	{
+		if ( !b3RecBlobRangeOk( m->vertexRingOffset, (int64_t)m->vertexCount + 1, sizeof( int ), minOff, byteCount ) )
+		{
+			return false;
+		}
+		const int* starts = (const int*)( bytes + m->vertexRingOffset );
+		int prev = 0;
+		for ( int i = 0; i <= m->vertexCount; ++i )
+		{
+			if ( starts[i] < prev || starts[i] > byteCount )
+			{
+				return false;
+			}
+			prev = starts[i];
+		}
+	}
+	const b3MeshTriangle* tris = (const b3MeshTriangle*)( bytes + m->triangleOffset );
+	for ( int i = 0; i < m->triangleCount; ++i )
+	{
+		if ( tris[i].index1 < 0 || tris[i].index1 >= m->vertexCount ||
+			 tris[i].index2 < 0 || tris[i].index2 >= m->vertexCount ||
+			 tris[i].index3 < 0 || tris[i].index3 >= m->vertexCount )
+		{
+			return false;
+		}
+	}
+	const b3MeshNode* nodes = (const b3MeshNode*)( bytes + m->nodeOffset );
+	for ( int i = 0; i < m->nodeCount; ++i )
+	{
+		if ( nodes[i].data.asLeaf.type == 3 )
+		{
+			if ( nodes[i].triangleOffset > (uint32_t)m->triangleCount ||
+				 nodes[i].data.asLeaf.triangleCount > (uint32_t)m->triangleCount - nodes[i].triangleOffset )
+			{
+				return false;
+			}
+		}
+		else
+		{
+			if ( i + 1 >= m->nodeCount ||
+				 nodes[i].data.asNode.childOffset < 2 ||
+				 nodes[i].data.asNode.childOffset >= (uint32_t)( m->nodeCount - i ) )
+			{
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static bool b3RecValidateHeightField( const uint8_t* bytes, int byteCount )
+{
+	if ( bytes == NULL || byteCount < (int)sizeof( b3HeightFieldData ) )
+	{
+		return false;
+	}
+	const b3HeightFieldData* hf = (const b3HeightFieldData*)bytes;
+	if ( hf->version != B3_HEIGHT_FIELD_VERSION || hf->byteCount != byteCount )
+	{
+		return false;
+	}
+	if ( hf->columnCount < 2 || hf->rowCount < 2 )
+	{
+		return false;
+	}
+	if ( !b3IsValidVec3( hf->scale ) || hf->scale.x <= 0.0f || hf->scale.z <= 0.0f )
+	{
+		return false;
+	}
+	if ( !b3IsValidFloat( hf->minHeight ) || !b3IsValidFloat( hf->maxHeight ) ||
+		 !b3IsValidFloat( hf->heightScale ) || hf->minHeight > hf->maxHeight || hf->heightScale <= 0.0f )
+	{
+		return false;
+	}
+	const int64_t heightCount = (int64_t)hf->columnCount * (int64_t)hf->rowCount;
+	const int64_t cellCount = (int64_t)( hf->columnCount - 1 ) * (int64_t)( hf->rowCount - 1 );
+	const int64_t triCount = 2 * cellCount;
+	const int minOff = (int)sizeof( b3HeightFieldData );
+	if ( !b3RecBlobRangeOk( hf->heightsOffset, heightCount, sizeof( uint16_t ), minOff, byteCount ) ||
+		 !b3RecBlobRangeOk( hf->materialOffset, cellCount, sizeof( uint8_t ), minOff, byteCount ) ||
+		 !b3RecBlobRangeOk( hf->flagsOffset, triCount, sizeof( uint8_t ), minOff, byteCount ) ||
+		 !b3RecBlobRangeOk( hf->vertexFlagOffset, ( heightCount + 7 ) / 8, sizeof( uint8_t ), minOff, byteCount ) )
+	{
+		return false;
+	}
+	return true;
+}
+
 // Load the trailing registry block and fill rdr->slots/slotCount, then the optional tag table.
 // Returns true on success. On failure sets rdr->ok = false and returns false.
 static bool b3RecLoadSlots( b3RecReader* rdr, const void* data, int size, uint64_t registryOffset, uint64_t registryByteCount )
@@ -2598,21 +2799,20 @@ static bool b3RecLoadSlots( b3RecReader* rdr, const void* data, int size, uint64
 		return true;
 	}
 
-	int regStart = (int)registryOffset;
-	int regEnd = regStart + (int)registryByteCount;
-	if ( regEnd > size )
+	if ( size < 0 || registryOffset > (uint64_t)size ||
+		 registryByteCount > (uint64_t)size - registryOffset )
 	{
 		printf( "b3ReplayFile: registry block out of bounds\n" );
 		return false;
 	}
-	if ( regStart + 4 > size )
+	if ( registryByteCount < 4 )
 	{
 		printf( "b3ReplayFile: registry too small\n" );
 		return false;
 	}
 
-	const uint8_t* dataEnd = (const uint8_t*)data + regEnd;
-	const uint8_t* rp = (const uint8_t*)data + regStart;
+	const uint8_t* rp = (const uint8_t*)data + (size_t)registryOffset;
+	const uint8_t* dataEnd = rp + (size_t)registryByteCount;
 	uint32_t count = (uint32_t)rp[0] | ( (uint32_t)rp[1] << 8 ) | ( (uint32_t)rp[2] << 16 ) | ( (uint32_t)rp[3] << 24 );
 	rp += 4;
 
@@ -2663,11 +2863,36 @@ static bool b3RecLoadSlots( b3RecReader* rdr, const void* data, int size, uint64
 			slots[i].byteCount = (int)byteCount;
 			slots[i].bytes = bytes;
 
-			// Validate the compound.
-			// todo validate other types?
-			if ( kind == b3_geometryCompound && b3ValidateCompound( bytes, (int)byteCount ) == NULL )
+			// Validate every geometry blob before it can be referenced.
+			switch ( (b3GeometryKind)kind )
 			{
-				error = "is not a valid compound";
+				case b3_geometryHull:
+					if ( !b3RecValidateHull( bytes, (int)byteCount ) )
+					{
+						error = "is not a valid hull";
+					}
+					break;
+				case b3_geometryMesh:
+					if ( !b3RecValidateMesh( bytes, (int)byteCount ) )
+					{
+						error = "is not a valid mesh";
+					}
+					break;
+				case b3_geometryHeightField:
+					if ( !b3RecValidateHeightField( bytes, (int)byteCount ) )
+					{
+						error = "is not a valid height field";
+					}
+					break;
+				case b3_geometryCompound:
+					if ( b3ValidateCompound( bytes, (int)byteCount ) == NULL )
+					{
+						error = "is not a valid compound";
+					}
+					break;
+				default:
+					error = "has an unknown geometry kind";
+					break;
 			}
 		}
 		if ( error != NULL )

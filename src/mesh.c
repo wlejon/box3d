@@ -274,6 +274,11 @@ static bool b3IsConsistent( const b3MeshData* mesh )
 				return false;
 			}
 
+			if ( count + 2 > 64 )
+			{
+				return false;
+			}
+
 			stack[count++] = child2;
 			stack[count++] = child1;
 		}
