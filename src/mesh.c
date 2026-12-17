@@ -1397,7 +1397,11 @@ static b3CosSin b3GetQuantizedCosSin( int code )
 
 int8_t b3QuantizeEdgeAngle( float radians )
 {
-	float scaled = radians * ( B3_EDGE_ANGLE_STEPS / B3_PI );
+	if ( !b3IsValidFloat( radians ) )
+	{
+		return 0;
+	}
+	float scaled = b3ClampFloat( radians * ( B3_EDGE_ANGLE_STEPS / B3_PI ), -127.0f, 127.0f );
 	int quantized = scaled >= 0.0f ? (int)( scaled + 0.5f ) : -(int)( 0.5f - scaled );
 	return (int8_t)b3ClampInt( quantized, -127, 127 );
 }
