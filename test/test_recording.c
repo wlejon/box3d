@@ -2074,6 +2074,67 @@ static int CorruptCompound( void )
 	return 0;
 }
 
+// A recorded hull whose ranges are fine but whose topology is broken must be refused before the
+// narrowphase walks it: a face loop that never returns to its start, or a twin that does not pair
+// back, would spin the manifold code forever.
+static int CorruptHull( void )
+{
+	b3BoxHull box = b3MakeBoxHull( 0.5f, 0.5f, 0.5f );
+	b3Recording* rec = b3CreateRecording( 0 );
+	ENSURE( rec != NULL );
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+	b3World_StartRecording( worldId, rec );
+	b3BodyDef bd = b3DefaultBodyDef();
+	bd.type = b3_dynamicBody;
+	b3BodyId bodyId = b3CreateBody( worldId, &bd );
+	b3ShapeDef sd = b3DefaultShapeDef();
+	b3CreateHullShape( bodyId, &sd, &box.base );
+	b3World_Step( worldId, 1.0f / 60.0f, 4 );
+	b3World_StopRecording( worldId );
+	b3DestroyWorld( worldId );
+
+	const uint8_t* recData = b3Recording_GetData( rec );
+	int recSize = b3Recording_GetSize( rec );
+	ENSURE( b3ValidateReplay( recData, recSize, 1 ) );
+
+	uint64_t version = B3_HULL_VERSION;
+	int blobOffset = -1;
+	for ( int i = 5; i + (int)sizeof( version ) <= recSize; ++i )
+	{
+		if ( memcmp( recData + i, &version, sizeof( version ) ) == 0 )
+		{
+			blobOffset = i;
+			break;
+		}
+	}
+	ENSURE( blobOffset > 0 );
+	ENSURE( recData[blobOffset - 5] == (uint8_t)b3_geometryHull );
+	b3HullData header;
+	memcpy( &header, recData + blobOffset, sizeof( header ) );
+	ENSURE( header.edgeCount >= 12 && header.faceCount >= 4 );
+
+	uint8_t* patched = (uint8_t*)b3Alloc( (size_t)recSize );
+	const b3HullFace* faces = (const b3HullFace*)( recData + blobOffset + header.faceOffset );
+
+	// An edge other than face 0's start that loops to itself.
+	memcpy( patched, recData, (size_t)recSize );
+	b3HullHalfEdge* edges = (b3HullHalfEdge*)( patched + blobOffset + header.edgeOffset );
+	int loopEdge = edges[faces[0].edge].next;
+	edges[loopEdge].next = (uint8_t)loopEdge;
+	ENSURE( b3ValidateReplay( patched, recSize, 1 ) == false );
+
+	// A twin that does not pair back.
+	memcpy( patched, recData, (size_t)recSize );
+	edges = (b3HullHalfEdge*)( patched + blobOffset + header.edgeOffset );
+	edges[0].twin = (uint8_t)( edges[0].twin == 1 ? 2 : 1 );
+	ENSURE( b3ValidateReplay( patched, recSize, 1 ) == false );
+
+	b3Free( patched, (size_t)recSize );
+	b3DestroyRecording( rec );
+	return 0;
+}
+
 // Geometry that shares a content hash but differs in bytes must dedup exactly. Mirrors the keyframe
 // flow that crashed: the seed appends every slot 1:1 (even byte-identical duplicates a hash
 // collision left in an already-recorded file), then capture must resolve a live blob back to an
@@ -2646,5 +2707,6 @@ int RecordingTest( void )
 	RUN_SUBTEST( TireJointReplay );
 	RUN_SUBTEST( ReservedHeaderBytes );
 	RUN_SUBTEST( CorruptCompound );
+	RUN_SUBTEST( CorruptHull );
 	return 0;
 }
