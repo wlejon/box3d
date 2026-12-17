@@ -2654,7 +2654,50 @@ static bool b3RecValidateHull( const uint8_t* bytes, int byteCount )
 			return false;
 		}
 	}
-	return true;
+
+	// Topology, not just ranges: the narrowphase walks each face's `next` loop
+	// until it returns to the face's edge, and crosses edges by `twin`. A loop
+	// that never returns (edges[e].next == e) or a twin that does not pair back
+	// would spin it forever, so each must hold here, where it is checked once.
+	for ( int i = 0; i < h->edgeCount; ++i )
+	{
+		const b3HullHalfEdge* e = edges + i;
+		if ( e->twin == i || edges[e->twin].twin != i )
+		{
+			return false;
+		}
+		// The twin starts where this edge ends.
+		if ( edges[e->twin].origin != edges[e->next].origin )
+		{
+			return false;
+		}
+	}
+	// Every face's loop closes, stays on its face, and the loops partition the
+	// edges: each edge on exactly one loop.
+	uint8_t onLoop[256] = { 0 };
+	int loopEdges = 0;
+	for ( int f = 0; f < h->faceCount; ++f )
+	{
+		const int start = faces[f].edge;
+		int e = start;
+		int steps = 0;
+		do
+		{
+			if ( edges[e].face != f || onLoop[e] || ++steps > h->edgeCount )
+			{
+				return false;
+			}
+			onLoop[e] = 1;
+			e = edges[e].next;
+		}
+		while ( e != start );
+		if ( steps < 3 )
+		{
+			return false;
+		}
+		loopEdges += steps;
+	}
+	return loopEdges == h->edgeCount;
 }
 
 static bool b3RecValidateMesh( const uint8_t* bytes, int byteCount )
@@ -2714,6 +2757,30 @@ static bool b3RecValidateMesh( const uint8_t* bytes, int byteCount )
 				return false;
 			}
 			prev = starts[i];
+		}
+		// Each non-empty ring is a uint16 cliff count then uint16 direction codes
+		// (mesh.c, b3VertexRing): the narrowphase reads the count from the ring's
+		// first two bytes and treats the last `cliffCount` entries as cliffs, so
+		// the ring must hold the count, whole entries, and no more cliffs than it
+		// has entries, and sit inside the blob past the header, 2-byte aligned.
+		for ( int i = 0; i < m->vertexCount; ++i )
+		{
+			const int ringBytes = starts[i + 1] - starts[i];
+			if ( ringBytes == 0 )
+			{
+				continue;
+			}
+			if ( starts[i] < minOff || ( starts[i] & 1 ) != 0 || ringBytes < (int)sizeof( uint16_t ) ||
+				 ( ringBytes - (int)sizeof( uint16_t ) ) % (int)sizeof( uint16_t ) != 0 )
+			{
+				return false;
+			}
+			uint16_t cliffCount;
+			memcpy( &cliffCount, bytes + starts[i], sizeof( cliffCount ) );
+			if ( cliffCount > ( ringBytes - (int)sizeof( uint16_t ) ) / (int)sizeof( uint16_t ) )
+			{
+				return false;
+			}
 		}
 	}
 	const b3MeshTriangle* tris = (const b3MeshTriangle*)( bytes + m->triangleOffset );
