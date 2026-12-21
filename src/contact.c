@@ -557,6 +557,12 @@ static bool b3ComputeConvexManifold( b3World* world, int workerIndex, b3Contact*
 	b3ShapeType typeB = shapeB->type;
 
 	b3ContactCache* cache = &contact->convexContact.cache;
+	if ( world->contactRecycleDistance == 0.0f )
+	{
+		// Stateless contact evaluation for deterministic rollback when contact caching is disabled.
+		cache->satCache = (b3SATCache){ 0 };
+		cache->simplexCache = (b3SimplexCache){ 0 };
+	}
 
 	int pointCapacity = B3_MAX_MANIFOLD_POINTS;
 	b3LocalManifoldPoint* pointBuffer = (b3LocalManifoldPoint*)b3Bump( &arena, pointCapacity * sizeof( b3LocalManifoldPoint ) );
