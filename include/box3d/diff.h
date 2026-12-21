@@ -134,6 +134,14 @@ B3_API void b3DiffCaptureStep( b3WorldId worldId, const b3BodyId* bodyIds, int b
 B3_API void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg, b3DiffBodyGrad* gradsInOut,
 								float* dForcesOut, float* dTorquesOut );
 
+/// Dense analytical Jacobian of one captured Box3D step over the 13*bodyCount state
+/// [pos(3), quat(4), linVel(3), angVel(3)] per body:
+///   AOut:       row-major (13*B) x (13*B), d(state1)/d(state0) (optional, may be NULL)
+///   BForceOut:  row-major (13*B) x (3*B),  d(state1)/d(force)  (optional, may be NULL)
+///   BTorqueOut: row-major (13*B) x (3*B),  d(state1)/d(torque) (optional, may be NULL)
+B3_API void b3DiffStepJacobian( const b3DiffStepTrace* trace, float reg,
+								double* AOut, double* BForceOut, double* BTorqueOut );
+
 #ifdef __cplusplus
 }
 #endif

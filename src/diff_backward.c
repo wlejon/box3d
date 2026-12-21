@@ -775,3 +775,72 @@ done:
 	free( gpos );
 	b3DiffFreeSystem( &sys );
 }
+
+void b3DiffStepJacobian( const b3DiffStepTrace* trace, float reg,
+						 double* AOut, double* BForceOut, double* BTorqueOut )
+{
+	if ( !trace || trace->bodyCount <= 0 )
+	{
+		return;
+	}
+	const int B = trace->bodyCount;
+	const int nx = 13 * B;
+	const int nu = 3 * B;
+	if ( AOut ) memset( AOut, 0, (size_t)nx * (size_t)nx * sizeof( double ) );
+	if ( BForceOut ) memset( BForceOut, 0, (size_t)nx * (size_t)nu * sizeof( double ) );
+	if ( BTorqueOut ) memset( BTorqueOut, 0, (size_t)nx * (size_t)nu * sizeof( double ) );
+
+	b3DiffBodyGrad* grads = (b3DiffBodyGrad*)calloc( (size_t)B, sizeof( b3DiffBodyGrad ) );
+	float* dF = BForceOut ? (float*)calloc( (size_t)nu, sizeof( float ) ) : NULL;
+	float* dT = BTorqueOut ? (float*)calloc( (size_t)nu, sizeof( float ) ) : NULL;
+	if ( !grads || ( BForceOut && !dF ) || ( BTorqueOut && !dT ) )
+	{
+		free( grads );
+		free( dF );
+		free( dT );
+		return;
+	}
+
+	for ( int row = 0; row < nx; ++row )
+	{
+		memset( grads, 0, (size_t)B * sizeof( b3DiffBodyGrad ) );
+		if ( dF ) memset( dF, 0, (size_t)nu * sizeof( float ) );
+		if ( dT ) memset( dT, 0, (size_t)nu * sizeof( float ) );
+
+		const int bi = row / 13;
+		const int ci = row % 13;
+		if ( ci < 3 ) grads[bi].dPos[ci] = 1.0f;
+		else if ( ci < 7 ) grads[bi].dQuat[ci - 3] = 1.0f;
+		else if ( ci < 10 ) grads[bi].dLinVel[ci - 7] = 1.0f;
+		else grads[bi].dAngVel[ci - 10] = 1.0f;
+
+		b3DiffBackwardStep( trace, reg, grads, dF, dT );
+
+		if ( AOut )
+		{
+			double* aRow = AOut + (size_t)row * (size_t)nx;
+			for ( int j = 0; j < B; ++j )
+			{
+				const int off = 13 * j;
+				for ( int k = 0; k < 3; ++k ) aRow[off + k] = (double)grads[j].dPos[k];
+				for ( int k = 0; k < 4; ++k ) aRow[off + 3 + k] = (double)grads[j].dQuat[k];
+				for ( int k = 0; k < 3; ++k ) aRow[off + 7 + k] = (double)grads[j].dLinVel[k];
+				for ( int k = 0; k < 3; ++k ) aRow[off + 10 + k] = (double)grads[j].dAngVel[k];
+			}
+		}
+		if ( BForceOut )
+		{
+			double* bfRow = BForceOut + (size_t)row * (size_t)nu;
+			for ( int k = 0; k < nu; ++k ) bfRow[k] = (double)dF[k];
+		}
+		if ( BTorqueOut )
+		{
+			double* btRow = BTorqueOut + (size_t)row * (size_t)nu;
+			for ( int k = 0; k < nu; ++k ) btRow[k] = (double)dT[k];
+		}
+	}
+
+	free( grads );
+	free( dF );
+	free( dT );
+}
