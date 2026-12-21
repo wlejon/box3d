@@ -237,9 +237,121 @@ static int WorldSnapshotBitExactRollbackTest( void )
 	return 0;
 }
 
+// Verify b3DiffBackwardRollout's ordered block-GS soft-solve + warm-start carry against
+// central finite differences on initial position and off-axis velocity of a prismatic
+// slider joint.
+static double EvalSliderLoss( float dy, float dvy )
+{
+	b3WorldDef wd = b3DefaultWorldDef();
+	wd.workerCount = 1;
+	b3WorldId w = b3CreateWorld( &wd );
+	b3BodyDef ad = b3DefaultBodyDef();
+	ad.position = (b3Pos){ 0.0f, 2.0f, 0.0f };
+	b3BodyId a = b3CreateBody( w, &ad );
+	b3ShapeDef sd = b3DefaultShapeDef();
+	sd.density = 1.0f / ( 0.4f * 0.4f * 0.4f );
+	b3BoxHull small = b3MakeBoxHull( 0.1f, 0.1f, 0.1f );
+	b3CreateHullShape( a, &sd, &small.base );
+
+	b3BodyDef bd = b3DefaultBodyDef();
+	bd.type = b3_dynamicBody;
+	bd.position = (b3Pos){ 0.5f, 2.0f, 0.0f };
+	b3BodyId b = b3CreateBody( w, &bd );
+	b3BoxHull bh = b3MakeBoxHull( 0.2f, 0.2f, 0.2f );
+	b3CreateHullShape( b, &sd, &bh.base );
+
+	b3PrismaticJointDef jd = b3DefaultPrismaticJointDef();
+	jd.base.bodyIdA = a;
+	jd.base.bodyIdB = b;
+	jd.base.localFrameA.p = (b3Vec3){ 0.0f, 0.0f, 0.0f };
+	jd.base.localFrameB.p = (b3Vec3){ -0.5f, 0.0f, 0.0f };
+	b3CreatePrismaticJoint( w, &jd );
+
+	b3Body_SetTransform( b, (b3Pos){ 0.5f, 2.0f + dy, 0.0f }, b3Quat_identity );
+	b3Body_SetLinearVelocity( b, (b3Vec3){ 0.0f, dvy, 0.0f } );
+	for ( int s = 0; s < 6; ++s )
+	{
+		b3Body_ApplyForceToCenter( b, (b3Vec3){ 1.0f, 2.0f, -1.5f }, true );
+		b3World_Step( w, 1.0f / 60.0f, 4 );
+	}
+	b3Pos p = b3Body_GetPosition( b );
+	b3Vec3 v = b3Body_GetLinearVelocity( b );
+	b3Vec3 om = b3Body_GetAngularVelocity( b );
+	double loss = 0.7 * p.x - 0.4 * p.y + 0.5 * p.z + 0.3 * v.x + 0.6 * v.y - 0.2 * v.z +
+				  0.5 * om.x - 0.3 * om.y + 0.4 * om.z;
+	b3DestroyWorld( w );
+	return loss;
+}
+
+static int DiffSoftConstraintBiasRolloutTest( void )
+{
+	b3WorldDef wd = b3DefaultWorldDef();
+	wd.workerCount = 1;
+	b3WorldId w = b3CreateWorld( &wd );
+	b3BodyDef ad = b3DefaultBodyDef();
+	ad.position = (b3Pos){ 0.0f, 2.0f, 0.0f };
+	b3BodyId a = b3CreateBody( w, &ad );
+	b3ShapeDef sd = b3DefaultShapeDef();
+	sd.density = 1.0f / ( 0.4f * 0.4f * 0.4f );
+	b3BoxHull small = b3MakeBoxHull( 0.1f, 0.1f, 0.1f );
+	b3CreateHullShape( a, &sd, &small.base );
+
+	b3BodyDef bd = b3DefaultBodyDef();
+	bd.type = b3_dynamicBody;
+	bd.position = (b3Pos){ 0.5f, 2.0f, 0.0f };
+	b3BodyId b = b3CreateBody( w, &bd );
+	b3BoxHull bh = b3MakeBoxHull( 0.2f, 0.2f, 0.2f );
+	b3CreateHullShape( b, &sd, &bh.base );
+
+	b3PrismaticJointDef jd = b3DefaultPrismaticJointDef();
+	jd.base.bodyIdA = a;
+	jd.base.bodyIdB = b;
+	jd.base.localFrameA.p = (b3Vec3){ 0.0f, 0.0f, 0.0f };
+	jd.base.localFrameB.p = (b3Vec3){ -0.5f, 0.0f, 0.0f };
+	b3CreatePrismaticJoint( w, &jd );
+
+	const float force[3] = { 1.0f, 2.0f, -1.5f };
+	b3DiffStepTrace traces[6];
+	const b3DiffStepTrace* ptrs[6];
+	for ( int s = 0; s < 6; ++s )
+	{
+		b3DiffStepTrace_Init( &traces[s] );
+		b3DiffCaptureStep( w, &b, 1, 1.0f / 60.0f, 4, force, NULL, &traces[s] );
+		ptrs[s] = &traces[s];
+	}
+	b3DiffBodyGrad grad = { 0 };
+	grad.dPos[0] = 0.7f;
+	grad.dPos[1] = -0.4f;
+	grad.dPos[2] = 0.5f;
+	grad.dLinVel[0] = 0.3f;
+	grad.dLinVel[1] = 0.6f;
+	grad.dLinVel[2] = -0.2f;
+	grad.dAngVel[0] = 0.5f;
+	grad.dAngVel[1] = -0.3f;
+	grad.dAngVel[2] = 0.4f;
+
+	b3DiffBackwardRollout( ptrs, 6, 1e-6f, &grad, NULL, NULL );
+
+	const float epsP = 1e-4f;
+	const float epsV = 1e-2f;
+	const double fdPosY = ( EvalSliderLoss( epsP, 0.0f ) - EvalSliderLoss( -epsP, 0.0f ) ) / ( 2.0 * epsP );
+	const double fdVelY = ( EvalSliderLoss( 0.0f, epsV ) - EvalSliderLoss( 0.0f, -epsV ) ) / ( 2.0 * epsV );
+	ENSURE( fabs( fdPosY ) > 1.0 );
+	ENSURE( fabs( (double)grad.dPos[1] - fdPosY ) < 0.01 * fabs( fdPosY ) );
+	ENSURE( fabs( (double)grad.dLinVel[1] - fdVelY ) < 0.02 * fabs( fdVelY ) + 1e-3 );
+
+	for ( int s = 0; s < 6; ++s )
+	{
+		b3DiffStepTrace_Destroy( &traces[s] );
+	}
+	b3DestroyWorld( w );
+	return 0;
+}
+
 int DiffStateTest( void )
 {
 	RUN_SUBTEST( SaveRestoreUndoesTrialSteps );
 	RUN_SUBTEST( WorldSnapshotBitExactRollbackTest );
+	RUN_SUBTEST( DiffSoftConstraintBiasRolloutTest );
 	return 0;
 }

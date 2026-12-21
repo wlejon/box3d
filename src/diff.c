@@ -197,19 +197,57 @@ static void b3DiffAddDamper( b3DiffStepTrace* trace, int a, int b, b3Vec3 rA, b3
 	trace->rowCount -= 1;
 }
 
+static uint64_t b3DiffMakeRowKey( uint8_t tag, uint32_t index1, uint32_t gen, uint32_t sub )
+{
+	return ( (uint64_t)tag << 56 ) | ( (uint64_t)( index1 & 0xFFFFFu ) << 36 ) |
+		   ( (uint64_t)( gen & 0xFFFFu ) << 20 ) | (uint64_t)( sub & 0xFFFFFu );
+}
+
+static void b3DiffAddSlideManifold( b3DiffStepTrace* trace, int a, int b, int normalStart, int normalCount, float mu,
+									b3Vec3 rA, b3Vec3 rB, b3Vec3 s, uint64_t key )
+{
+	if ( trace->slideCount == trace->slideCapacity )
+	{
+		int cap = trace->slideCapacity > 0 ? 2 * trace->slideCapacity : 8;
+		b3DiffSlideManifold* grown = (b3DiffSlideManifold*)realloc( trace->slides, (size_t)cap * sizeof( b3DiffSlideManifold ) );
+		if ( grown == NULL )
+		{
+			return;
+		}
+		trace->slides = grown;
+		trace->slideCapacity = cap;
+	}
+	b3DiffSlideManifold* sm = trace->slides + trace->slideCount++;
+	memset( sm, 0, sizeof( *sm ) );
+	sm->bodyA = a;
+	sm->bodyB = b;
+	sm->normalStart = normalStart;
+	sm->normalCount = normalCount;
+	sm->mu = mu;
+	sm->key = key;
+	// J_slip = [-s, -(rA x s), +s, +(rB x s)], so impulse -mu*N along J_slip opposes slip velocity.
+	b3DiffSet3( sm->slipLinA, b3Neg( s ) );
+	b3DiffSet3( sm->slipAngA, b3Neg( b3Cross( rA, s ) ) );
+	b3DiffSet3( sm->slipLinB, s );
+	b3DiffSet3( sm->slipAngB, b3Cross( rB, s ) );
+}
+
 typedef struct b3DiffSoft
 {
 	float rate;
+	float biasRate;
 	float massScale;
 } b3DiffSoft;
 
-static void b3DiffCaptureManifold( b3DiffStepTrace* trace, int a, int b, float mu, b3DiffSoft soft, const b3Manifold* m )
+static void b3DiffCaptureManifold( b3DiffStepTrace* trace, int a, int b, float mu, b3DiffSoft soft, const b3Manifold* m,
+								   b3ContactId contactId, int manifoldIdx, int* nextBlockId )
 {
 	b3Vec3 n = m->normal;
 	b3Vec3 rA = b3Vec3_zero, rB = b3Vec3_zero;
 	float normalSum = 0.0f;
 	int first = trace->rowCount;
 	int active = 0;
+	const uint32_t mBase = (uint32_t)manifoldIdx * 16u;
 	for ( int i = 0; i < m->pointCount; ++i )
 	{
 		const b3ManifoldPoint* mp = m->points + i;
@@ -223,7 +261,11 @@ static void b3DiffCaptureManifold( b3DiffStepTrace* trace, int a, int b, float m
 			return;
 		}
 		row->positionRate = soft.rate;
+		row->biasRate = soft.biasRate;
 		row->massScale = soft.massScale;
+		row->blockId = ( *nextBlockId )++;
+		row->flags = (uint8_t)( b3_diffRowSolve | b3_diffRowRelax | b3_diffRowWarmStart );
+		row->key = b3DiffMakeRowKey( 2u, (uint32_t)contactId.index1, (uint32_t)contactId.generation, mBase + (uint32_t)i );
 		rA = b3Add( rA, mp->anchorA );
 		rB = b3Add( rB, mp->anchorB );
 		normalSum += mp->normalImpulse;
@@ -247,28 +289,20 @@ static void b3DiffCaptureManifold( b3DiffStepTrace* trace, int a, int b, float m
 
 	if ( sliding )
 	{
-		// Each normal impulse brings mu times itself along -slip: D = J_n - mu * J_slip.
 		b3Vec3 s = b3MulSV( 1.0f / slip, vt );
-		// A push across the slip turns the friction with it: the friction impulse across
-		// the slip is mu * normalImpulse / slip per unit of cross velocity.
 		b3Vec3 across = b3Normalize( b3Cross( n, s ) );
 		b3DiffAddDamper( trace, a, b, rA, rB, across, mu * normalSum / slip );
-		// Box3D limits twist friction on its own, so it holds while the manifold slides.
+		uint64_t slideKey = b3DiffMakeRowKey( 3u, (uint32_t)contactId.index1, (uint32_t)contactId.generation, mBase );
+		b3DiffAddSlideManifold( trace, a, b, first, active, mu, rA, rB, s, slideKey );
 		if ( b3AbsFloat( twist ) < 1.0e-2f )
 		{
+			int twIdx = trace->rowCount;
 			b3DiffAddAngularRow( trace, a, b, n );
-		}
-		b3Vec3 sA = b3Cross( rA, s ), sB = b3Cross( rB, s );
-		for ( int r = first; r < first + active; ++r )
-		{
-			b3DiffRow* row = trace->rows + r;
-			for ( int k = 0; k < 3; ++k )
+			if ( trace->rowCount > twIdx )
 			{
-				const float sk = ( &s.x )[k];
-				row->coupleLinA[k] += mu * sk;
-				row->coupleAngA[k] += mu * ( &sA.x )[k];
-				row->coupleLinB[k] -= mu * sk;
-				row->coupleAngB[k] -= mu * ( &sB.x )[k];
+				trace->rows[twIdx].blockId = ( *nextBlockId )++;
+				trace->rows[twIdx].flags = (uint8_t)( b3_diffRowRelax | b3_diffRowWarmStart );
+				trace->rows[twIdx].key = b3DiffMakeRowKey( 2u, (uint32_t)contactId.index1, (uint32_t)contactId.generation, mBase + 12u );
 			}
 		}
 		trace->slidingManifoldCount += 1;
@@ -277,9 +311,26 @@ static void b3DiffCaptureManifold( b3DiffStepTrace* trace, int a, int b, float m
 	{
 		b3Vec3 t1, t2;
 		b3DiffPerpBasis( n, &t1, &t2 );
+		int fricBlock = ( *nextBlockId )++;
+		int fStart = trace->rowCount;
 		b3DiffAddPointRow( trace, a, b, rA, rB, t1 );
 		b3DiffAddPointRow( trace, a, b, rA, rB, t2 );
+		for ( int r = fStart; r < trace->rowCount; ++r )
+		{
+			trace->rows[r].blockId = fricBlock;
+			trace->rows[r].flags = (uint8_t)( b3_diffRowRelax | b3_diffRowWarmStart );
+			trace->rows[r].key =
+				b3DiffMakeRowKey( 2u, (uint32_t)contactId.index1, (uint32_t)contactId.generation, mBase + 8u + (uint32_t)( r - fStart ) );
+		}
+		int twStart = trace->rowCount;
 		b3DiffAddAngularRow( trace, a, b, n );
+		if ( trace->rowCount > twStart )
+		{
+			trace->rows[twStart].blockId = ( *nextBlockId )++;
+			trace->rows[twStart].flags = (uint8_t)( b3_diffRowRelax | b3_diffRowWarmStart );
+			trace->rows[twStart].key =
+				b3DiffMakeRowKey( 2u, (uint32_t)contactId.index1, (uint32_t)contactId.generation, mBase + 12u );
+		}
 		trace->stickingManifoldCount += 1;
 	}
 }
@@ -288,7 +339,7 @@ static void b3DiffCaptureManifold( b3DiffStepTrace* trace, int a, int b, float m
 // error the biased solve removes in one sub-step, and massScale itself.
 static b3DiffSoft b3DiffSoftness( float hertz, float zeta, float h )
 {
-	b3DiffSoft soft = { 0.0f, 1.0f };
+	b3DiffSoft soft = { 0.0f, 0.0f, 1.0f };
 	if ( hertz <= 0.0f || h <= 0.0f )
 	{
 		return soft;
@@ -301,27 +352,33 @@ static b3DiffSoft b3DiffSoftness( float hertz, float zeta, float h )
 		return soft;
 	}
 	soft.massScale = a2 / ( 1.0f + a2 );
-	soft.rate = h * soft.massScale * ( omega / a1 );
+	soft.biasRate = omega / a1;
+	soft.rate = h * soft.massScale * soft.biasRate;
 	return soft;
 }
 
-static void b3DiffCaptureJointRows( b3DiffStepTrace* trace, b3JointId joint, int a, int b );
+static void b3DiffCaptureJointRows( b3DiffStepTrace* trace, b3JointId joint, int a, int b, int* nextBlockId );
 
-static void b3DiffCaptureJoint( b3DiffStepTrace* trace, b3JointId joint, int a, int b, float h )
+static void b3DiffCaptureJoint( b3DiffStepTrace* trace, b3JointId joint, int a, int b, float h, int* nextBlockId )
 {
 	int first = trace->rowCount;
-	b3DiffCaptureJointRows( trace, joint, a, b );
+	b3DiffCaptureJointRows( trace, joint, a, b, nextBlockId );
 	float hertz = 0.0f, zeta = 0.0f;
 	b3Joint_GetConstraintTuning( joint, &hertz, &zeta );
 	b3DiffSoft soft = b3DiffSoftness( b3MinFloat( hertz, 0.25f / h ), zeta, h );
 	for ( int r = first; r < trace->rowCount; ++r )
 	{
 		trace->rows[r].positionRate = soft.rate;
+		trace->rows[r].biasRate = soft.biasRate;
 		trace->rows[r].massScale = soft.massScale;
+		trace->rows[r].flags =
+			(uint8_t)( b3_diffRowSolve | b3_diffRowRelax | b3_diffRowCoupleInSolve | b3_diffRowWarmStart );
+		trace->rows[r].key =
+			b3DiffMakeRowKey( 1u, (uint32_t)joint.index1, (uint32_t)joint.generation, (uint32_t)( r - first ) );
 	}
 }
 
-static void b3DiffCaptureJointRows( b3DiffStepTrace* trace, b3JointId joint, int a, int b )
+static void b3DiffCaptureJointRows( b3DiffStepTrace* trace, b3JointId joint, int a, int b, int* nextBlockId )
 {
 	b3JointType type = b3Joint_GetType( joint );
 	if ( type == b3_filterJoint )
@@ -344,6 +401,7 @@ static void b3DiffCaptureJointRows( b3DiffStepTrace* trace, b3JointId joint, int
 	const b3Vec3 ex = b3Vec3_axisX, ey = b3Vec3_axisY, ez = b3Vec3_axisZ;
 	b3Vec3 t1, t2;
 
+	// Emit blocks in Box3D's exact solver order: angular block first, linear block second.
 	switch ( type )
 	{
 		case b3_distanceJoint:
@@ -359,40 +417,73 @@ static void b3DiffCaptureJointRows( b3DiffStepTrace* trace, b3JointId joint, int
 			{
 				return;
 			}
+			int blk = ( *nextBlockId )++;
+			int s = trace->rowCount;
 			b3DiffAddPointRow( trace, a, b, rA, rB, b3MulSV( 1.0f / len, d ) );
+			for ( int r = s; r < trace->rowCount; ++r ) trace->rows[r].blockId = blk;
 			break;
 		}
 		case b3_sphericalJoint:
+		{
+			int blk = ( *nextBlockId )++;
+			int s = trace->rowCount;
 			b3DiffAddPointRow( trace, a, b, rA, rB, ex );
 			b3DiffAddPointRow( trace, a, b, rA, rB, ey );
 			b3DiffAddPointRow( trace, a, b, rA, rB, ez );
+			for ( int r = s; r < trace->rowCount; ++r ) trace->rows[r].blockId = blk;
 			break;
+		}
 		case b3_revoluteJoint:
-			b3DiffAddPointRow( trace, a, b, rA, rB, ex );
-			b3DiffAddPointRow( trace, a, b, rA, rB, ey );
-			b3DiffAddPointRow( trace, a, b, rA, rB, ez );
+		{
+			int angBlk = ( *nextBlockId )++;
+			int s0 = trace->rowCount;
 			b3DiffPerpBasis( axis, &t1, &t2 );
 			b3DiffAddAngularRow( trace, a, b, t1 );
 			b3DiffAddAngularRow( trace, a, b, t2 );
-			break;
-		case b3_weldJoint:
+			for ( int r = s0; r < trace->rowCount; ++r ) trace->rows[r].blockId = angBlk;
+
+			int linBlk = ( *nextBlockId )++;
+			int s1 = trace->rowCount;
 			b3DiffAddPointRow( trace, a, b, rA, rB, ex );
 			b3DiffAddPointRow( trace, a, b, rA, rB, ey );
 			b3DiffAddPointRow( trace, a, b, rA, rB, ez );
+			for ( int r = s1; r < trace->rowCount; ++r ) trace->rows[r].blockId = linBlk;
+			break;
+		}
+		case b3_weldJoint:
+		{
+			int angBlk = ( *nextBlockId )++;
+			int s0 = trace->rowCount;
 			b3DiffAddAngularRow( trace, a, b, ex );
 			b3DiffAddAngularRow( trace, a, b, ey );
 			b3DiffAddAngularRow( trace, a, b, ez );
+			for ( int r = s0; r < trace->rowCount; ++r ) trace->rows[r].blockId = angBlk;
+
+			int linBlk = ( *nextBlockId )++;
+			int s1 = trace->rowCount;
+			b3DiffAddPointRow( trace, a, b, rA, rB, ex );
+			b3DiffAddPointRow( trace, a, b, rA, rB, ey );
+			b3DiffAddPointRow( trace, a, b, rA, rB, ez );
+			for ( int r = s1; r < trace->rowCount; ++r ) trace->rows[r].blockId = linBlk;
 			break;
+		}
 		case b3_prismaticJoint:
 		{
+			int angBlk = ( *nextBlockId )++;
+			int s0 = trace->rowCount;
+			b3DiffAddAngularRow( trace, a, b, ex );
+			b3DiffAddAngularRow( trace, a, b, ey );
+			b3DiffAddAngularRow( trace, a, b, ez );
+			for ( int r = s0; r < trace->rowCount; ++r ) trace->rows[r].blockId = angBlk;
+
 			// Anchor B's offset across the axis is held: its lever arm on A runs to anchor B.
+			int linBlk = ( *nextBlockId )++;
+			int s1 = trace->rowCount;
 			b3Vec3 rAB = b3Sub( pB, cA );
 			b3DiffPerpBasis( axis, &t1, &t2 );
 			b3DiffAddPointRow( trace, a, b, rAB, rB, t1 );
 			b3DiffAddPointRow( trace, a, b, rAB, rB, t2 );
-			b3DiffAddAngularRow( trace, a, b, ex );
-			b3DiffAddAngularRow( trace, a, b, ey );
-			b3DiffAddAngularRow( trace, a, b, ez );
+			for ( int r = s1; r < trace->rowCount; ++r ) trace->rows[r].blockId = linBlk;
 			break;
 		}
 		default:
@@ -445,7 +536,8 @@ static uint64_t b3DiffJointKey( b3JointId id )
 	return ( (uint64_t)(uint32_t)id.index1 << 32 ) | ( (uint64_t)id.world0 << 16 ) | (uint64_t)id.generation;
 }
 
-static void b3DiffCaptureJoints( b3DiffStepTrace* trace, const b3BodyId* bodyIds, int bodyCount, float h )
+static void b3DiffCaptureJoints( b3DiffStepTrace* trace, const b3BodyId* bodyIds, int bodyCount, float h,
+								 int* nextBlockId )
 {
 	b3DiffIdSet seen = { 0 };
 	b3JointId* joints = NULL;
@@ -477,7 +569,7 @@ static void b3DiffCaptureJoints( b3DiffStepTrace* trace, const b3BodyId* bodyIds
 			}
 			int a = b3DiffFindBody( bodyIds, bodyCount, b3Joint_GetBodyA( joints[j] ) );
 			int b = b3DiffFindBody( bodyIds, bodyCount, b3Joint_GetBodyB( joints[j] ) );
-			b3DiffCaptureJoint( trace, joints[j], a, b, h );
+			b3DiffCaptureJoint( trace, joints[j], a, b, h, nextBlockId );
 		}
 	}
 	free( joints );
@@ -498,6 +590,7 @@ void b3DiffStepTrace_Destroy( b3DiffStepTrace* trace )
 	free( trace->bodies );
 	free( trace->rows );
 	free( trace->dampers );
+	free( trace->slides );
 	memset( trace, 0, sizeof( *trace ) );
 }
 
@@ -580,7 +673,8 @@ void b3DiffCaptureStep( b3WorldId worldId, const b3BodyId* bodyIds, int bodyCoun
 	// Box3D prepares joints from the state at the start of the step, so their rows are
 	// taken now; contacts are taken after, when the step's impulses are known.
 	const float h = dt / (float)trace->subStepCount;
-	b3DiffCaptureJoints( trace, bodyIds, bodyCount, h );
+	int nextBlockId = 0;
+	b3DiffCaptureJoints( trace, bodyIds, bodyCount, h, &nextBlockId );
 
 	b3World_Step( worldId, dt, trace->subStepCount );
 
@@ -637,7 +731,8 @@ void b3DiffCaptureStep( b3WorldId worldId, const b3BodyId* bodyIds, int bodyCoun
 			b3DiffSoft soft = touchesStatic ? staticSoft : contactSoft;
 			for ( int m = 0; m < contacts[c].manifoldCount; ++m )
 			{
-				b3DiffCaptureManifold( trace, a, b, mu, soft, contacts[c].manifolds + m );
+				b3DiffCaptureManifold( trace, a, b, mu, soft, contacts[c].manifolds + m, contacts[c].contactId, m,
+									   &nextBlockId );
 			}
 		}
 	}

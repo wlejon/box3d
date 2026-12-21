@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Erin Catto
 // SPDX-License-Identifier: MIT
 
-// Reverse pass of the step gradient: differentiates the sub-stepped linear model of a
-// captured step described in diff.h.
+// Reverse pass of the step gradient: differentiates Box3D's ordered block Gauss-Seidel
+// soft-solve + position-integration + relax sub-step loop (see diff.h).
 
 #include "box3d/diff.h"
+#include "diff_math.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -88,17 +89,31 @@ static void b3DiffLuSolve( const double* lu, const int* piv, int n, double* x )
 	}
 }
 
+typedef struct b3DiffBlock
+{
+	int start;
+	int count;
+	uint8_t flags;
+	double* luSolve;
+	double* luSolveT;
+	int* pivSolve;
+	int* pivSolveT;
+	bool solveOk;
+	double* luRelax;
+	double* luRelaxT;
+	int* pivRelax;
+	int* pivRelaxT;
+	bool relaxOk;
+} b3DiffBlock;
+
 typedef struct b3DiffSystem
 {
 	int bodyCount;
 	int rowCount;
 	const b3DiffBodyState* bodies;
 	const b3DiffRow* rows;
-	double* lu;	  // J M^-1 D^T
-	int* piv;
-	double* luT;  // its transpose
-	int* pivT;
-	bool ok;
+	b3DiffBlock* blocks;
+	int blockCount;
 } b3DiffSystem;
 
 static bool b3DiffMovable( const b3DiffSystem* sys, int b )
@@ -106,7 +121,6 @@ static bool b3DiffMovable( const b3DiffSystem* sys, int b )
 	return b >= 0 && sys->bodies[b].isDynamic;
 }
 
-// out = M^-1 * (lin, ang) for body b
 static void b3DiffApplyInvMass( const b3DiffBodyState* s, const double lin[3], const double ang[3], double outLin[3],
 								double outAng[3] )
 {
@@ -117,7 +131,7 @@ static void b3DiffApplyInvMass( const b3DiffBodyState* s, const double lin[3], c
 	}
 }
 
-// Row parts as doubles: which = 0 for J, 1 for D; side 0 = A, 1 = B
+// which = 0 for J, 1 for D; side 0 = A, 1 = B
 static void b3DiffRowPart( const b3DiffRow* r, int which, int side, double lin[3], double ang[3] )
 {
 	const float* l = which == 0 ? ( side == 0 ? r->linA : r->linB ) : ( side == 0 ? r->coupleLinA : r->coupleLinB );
@@ -134,12 +148,39 @@ static int b3DiffRowBody( const b3DiffRow* r, int side )
 	return side == 0 ? r->bodyA : r->bodyB;
 }
 
-// y = R u, where R is J (which = 0) or D (which = 1), optionally scaled by M^-1 first.
-static void b3DiffRowsTimes( const b3DiffSystem* sys, int which, bool invMassFirst, const double* u, double* y )
+static double b3DiffPairEntry( const b3DiffSystem* sys, const b3DiffRow* jr, const b3DiffRow* dc, int colWhich )
 {
-	for ( int r = 0; r < sys->rowCount; ++r )
+	double e = 0.0;
+	for ( int sj = 0; sj < 2; ++sj )
 	{
-		const b3DiffRow* row = sys->rows + r;
+		int b = b3DiffRowBody( jr, sj );
+		if ( b3DiffMovable( sys, b ) == false )
+		{
+			continue;
+		}
+		for ( int sd = 0; sd < 2; ++sd )
+		{
+			if ( b3DiffRowBody( dc, sd ) != b )
+			{
+				continue;
+			}
+			double jl[3], ja[3], dl[3], da[3], ml[3], ma[3];
+			b3DiffRowPart( jr, 0, sj, jl, ja );
+			b3DiffRowPart( dc, colWhich, sd, dl, da );
+			b3DiffApplyInvMass( sys->bodies + b, dl, da, ml, ma );
+			e += jl[0] * ml[0] + jl[1] * ml[1] + jl[2] * ml[2] + ja[0] * ma[0] + ja[1] * ma[1] + ja[2] * ma[2];
+		}
+	}
+	return e;
+}
+
+// y[0..count-1] = R[start..start+count] * (invMassFirst ? M^-1 : I) * u
+static void b3DiffSliceTimes( const b3DiffSystem* sys, const b3DiffRow* rows, int count, int which, bool invMassFirst,
+							  const double* u, double* y )
+{
+	for ( int r = 0; r < count; ++r )
+	{
+		const b3DiffRow* row = rows + r;
 		double s = 0.0;
 		for ( int side = 0; side < 2; ++side )
 		{
@@ -166,12 +207,18 @@ static void b3DiffRowsTimes( const b3DiffSystem* sys, int which, bool invMassFir
 	}
 }
 
-// u -= (invMass ? M^-1 : I) R^T x
-static void b3DiffSubRowsTransposed( const b3DiffSystem* sys, int which, bool invMass, const double* x, double* u )
+// u += sign * (invMass ? M^-1 : I) * R^T * x
+static void b3DiffAddSliceTransposed( const b3DiffSystem* sys, const b3DiffRow* rows, int count, int which, bool invMass,
+									  double sign, const double* x, double* u )
 {
-	for ( int r = 0; r < sys->rowCount; ++r )
+	for ( int r = 0; r < count; ++r )
 	{
-		const b3DiffRow* row = sys->rows + r;
+		const double xr = sign * x[r];
+		if ( xr == 0.0 )
+		{
+			continue;
+		}
+		const b3DiffRow* row = rows + r;
 		for ( int side = 0; side < 2; ++side )
 		{
 			int b = b3DiffRowBody( row, side );
@@ -183,8 +230,8 @@ static void b3DiffSubRowsTransposed( const b3DiffSystem* sys, int which, bool in
 			b3DiffRowPart( row, which, side, lin, ang );
 			for ( int k = 0; k < 3; ++k )
 			{
-				lin[k] *= x[r];
-				ang[k] *= x[r];
+				lin[k] *= xr;
+				ang[k] *= xr;
 			}
 			if ( invMass )
 			{
@@ -197,37 +244,51 @@ static void b3DiffSubRowsTransposed( const b3DiffSystem* sys, int which, bool in
 			}
 			for ( int k = 0; k < 3; ++k )
 			{
-				u[6 * b + k] -= dl[k];
-				u[6 * b + 3 + k] -= da[k];
+				u[6 * b + k] += dl[k];
+				u[6 * b + 3 + k] += da[k];
 			}
 		}
 	}
 }
 
-static double b3DiffPairEntry( const b3DiffSystem* sys, const b3DiffRow* jr, const b3DiffRow* dc )
+static bool b3DiffFactorBlockMatrix( const b3DiffSystem* sys, const b3DiffRow* rows, int K, int colWhich, float reg,
+									 double** luOut, double** luTOut, int** pivOut, int** pivTOut )
 {
-	double e = 0.0;
-	for ( int sj = 0; sj < 2; ++sj )
+	double* lu = (double*)calloc( (size_t)K * (size_t)K, sizeof( double ) );
+	double* luT = (double*)calloc( (size_t)K * (size_t)K, sizeof( double ) );
+	int* piv = (int*)calloc( (size_t)K, sizeof( int ) );
+	int* pivT = (int*)calloc( (size_t)K, sizeof( int ) );
+	if ( !lu || !luT || !piv || !pivT )
 	{
-		int b = b3DiffRowBody( jr, sj );
-		if ( b3DiffMovable( sys, b ) == false )
-		{
-			continue;
-		}
-		for ( int sd = 0; sd < 2; ++sd )
-		{
-			if ( b3DiffRowBody( dc, sd ) != b )
-			{
-				continue;
-			}
-			double jl[3], ja[3], dl[3], da[3], ml[3], ma[3];
-			b3DiffRowPart( jr, 0, sj, jl, ja );
-			b3DiffRowPart( dc, 1, sd, dl, da );
-			b3DiffApplyInvMass( sys->bodies + b, dl, da, ml, ma );
-			e += jl[0] * ml[0] + jl[1] * ml[1] + jl[2] * ml[2] + ja[0] * ma[0] + ja[1] * ma[1] + ja[2] * ma[2];
-		}
+		free( lu );
+		free( luT );
+		free( piv );
+		free( pivT );
+		return false;
 	}
-	return e;
+	double maxDiag = 0.0;
+	for ( int r = 0; r < K; ++r )
+	{
+		for ( int c = 0; c < K; ++c )
+		{
+			double e = b3DiffPairEntry( sys, rows + r, rows + c, colWhich );
+			lu[r * K + c] = e;
+			luT[c * K + r] = e;
+		}
+		maxDiag = fmax( maxDiag, fabs( lu[r * K + r] ) );
+	}
+	const double shift = ( reg > 0.0f ? (double)reg : 1e-6 ) * ( maxDiag > 0.0 ? maxDiag : 1.0 );
+	for ( int r = 0; r < K; ++r )
+	{
+		lu[r * K + r] += shift;
+		luT[r * K + r] += shift;
+	}
+	bool ok = b3DiffLuFactor( lu, piv, K ) && b3DiffLuFactor( luT, pivT, K );
+	*luOut = lu;
+	*luTOut = luT;
+	*pivOut = piv;
+	*pivTOut = pivT;
+	return ok;
 }
 
 static void b3DiffBuildSystem( b3DiffSystem* sys, const b3DiffStepTrace* trace, float reg )
@@ -236,343 +297,189 @@ static void b3DiffBuildSystem( b3DiffSystem* sys, const b3DiffStepTrace* trace, 
 	sys->bodyCount = trace->bodyCount;
 	sys->bodies = trace->bodies;
 	sys->rows = trace->rows;
+	sys->rowCount = trace->rowCount;
 	const int K = trace->rowCount;
-	sys->rowCount = K;
 	if ( K == 0 )
 	{
-		sys->ok = true;
 		return;
 	}
-	sys->lu = (double*)calloc( (size_t)K * (size_t)K, sizeof( double ) );
-	sys->luT = (double*)calloc( (size_t)K * (size_t)K, sizeof( double ) );
-	sys->piv = (int*)calloc( (size_t)K, sizeof( int ) );
-	sys->pivT = (int*)calloc( (size_t)K, sizeof( int ) );
-	if ( !sys->lu || !sys->luT || !sys->piv || !sys->pivT )
+
+	// Count contiguous blocks sharing `blockId`.
+	int blockCount = 0;
+	for ( int r = 0; r < K; )
 	{
-		return;
-	}
-	double maxDiag = 0.0;
-	for ( int r = 0; r < K; ++r )
-	{
-		for ( int c = 0; c < K; ++c )
+		int bid = trace->rows[r].blockId;
+		int end = r + 1;
+		while ( end < K && trace->rows[end].blockId == bid )
 		{
-			double e = b3DiffPairEntry( sys, trace->rows + r, trace->rows + c );
-			sys->lu[r * K + c] = e;
-			sys->luT[c * K + r] = e;
+			++end;
 		}
-		maxDiag = fmax( maxDiag, fabs( sys->lu[r * K + r] ) );
+		++blockCount;
+		r = end;
 	}
-	// Rows on bodies that cannot move have empty rows; the shift keeps the system solvable
-	// (their multipliers come out zero) and settles redundant rows, such as four points of
-	// one face, without visibly biasing the rest.
-	const double shift = ( reg > 0.0f ? (double)reg : 1e-6 ) * ( maxDiag > 0.0 ? maxDiag : 1.0 );
-	for ( int r = 0; r < K; ++r )
+
+	sys->blocks = (b3DiffBlock*)calloc( (size_t)blockCount, sizeof( b3DiffBlock ) );
+	if ( !sys->blocks )
 	{
-		sys->lu[r * K + r] += shift;
-		sys->luT[r * K + r] += shift;
+		return;
 	}
-	sys->ok = b3DiffLuFactor( sys->lu, sys->piv, K ) && b3DiffLuFactor( sys->luT, sys->pivT, K );
+	sys->blockCount = blockCount;
+
+	int bi = 0;
+	for ( int r = 0; r < K; )
+	{
+		int bid = trace->rows[r].blockId;
+		int end = r + 1;
+		while ( end < K && trace->rows[end].blockId == bid )
+		{
+			++end;
+		}
+		b3DiffBlock* blk = sys->blocks + bi++;
+		blk->start = r;
+		blk->count = end - r;
+		uint8_t flags = trace->rows[r].flags;
+		if ( flags == 0 )
+		{
+			flags = (uint8_t)( b3_diffRowSolve | b3_diffRowRelax | b3_diffRowCoupleInSolve | b3_diffRowWarmStart );
+		}
+		blk->flags = flags;
+		const int solveWhich = ( flags & b3_diffRowCoupleInSolve ) ? 1 : 0;
+		if ( flags & b3_diffRowSolve )
+		{
+			blk->solveOk = b3DiffFactorBlockMatrix( sys, trace->rows + r, blk->count, solveWhich, reg, &blk->luSolve,
+													&blk->luSolveT, &blk->pivSolve, &blk->pivSolveT );
+		}
+		if ( flags & b3_diffRowRelax )
+		{
+			blk->relaxOk = b3DiffFactorBlockMatrix( sys, trace->rows + r, blk->count, 1, reg, &blk->luRelax, &blk->luRelaxT,
+													&blk->pivRelax, &blk->pivRelaxT );
+		}
+		r = end;
+	}
 }
 
 static void b3DiffFreeSystem( b3DiffSystem* sys )
 {
-	free( sys->lu );
-	free( sys->luT );
-	free( sys->piv );
-	free( sys->pivT );
-}
-
-// u <- P u = u - M^-1 D^T (J M^-1 D^T)^-1 J u
-static void b3DiffProject( const b3DiffSystem* sys, double* u, double* scratch )
-{
-	if ( sys->rowCount == 0 || sys->ok == false )
+	for ( int b = 0; b < sys->blockCount; ++b )
 	{
-		return;
+		free( sys->blocks[b].luSolve );
+		free( sys->blocks[b].luSolveT );
+		free( sys->blocks[b].pivSolve );
+		free( sys->blocks[b].pivSolveT );
+		free( sys->blocks[b].luRelax );
+		free( sys->blocks[b].luRelaxT );
+		free( sys->blocks[b].pivRelax );
+		free( sys->blocks[b].pivRelaxT );
 	}
-	b3DiffRowsTimes( sys, 0, false, u, scratch );
-	b3DiffLuSolve( sys->lu, sys->piv, sys->rowCount, scratch );
-	b3DiffSubRowsTransposed( sys, 1, true, scratch, u );
-}
-
-// g <- P^T g = g - J^T (J M^-1 D^T)^-T D M^-1 g
-static void b3DiffProjectTransposed( const b3DiffSystem* sys, double* g, double* scratch )
-{
-	if ( sys->rowCount == 0 || sys->ok == false )
-	{
-		return;
-	}
-	b3DiffRowsTimes( sys, 1, true, g, scratch );
-	b3DiffLuSolve( sys->luT, sys->pivT, sys->rowCount, scratch );
-	b3DiffSubRowsTransposed( sys, 0, false, scratch, g );
-}
-
-// g <- g - J^T S A^-T D M^-1 g, S = diag(massScale): the reverse of the soft solve's
-// velocity, which positions integrate before the relax pass.
-static void b3DiffSoftProjectTransposed( const b3DiffSystem* sys, double* g, double* scratch )
-{
-	if ( sys->rowCount == 0 || sys->ok == false )
-	{
-		return;
-	}
-	b3DiffRowsTimes( sys, 1, true, g, scratch );
-	b3DiffLuSolve( sys->luT, sys->pivT, sys->rowCount, scratch );
-	for ( int r = 0; r < sys->rowCount; ++r )
-	{
-		scratch[r] *= sys->rows[r].massScale;
-	}
-	b3DiffSubRowsTransposed( sys, 0, false, scratch, g );
+	free( sys->blocks );
 }
 
 // Sliding friction's turn: u <- u - M^-1 J^T k J u per damper row, k = c / (1 + c J M^-1 J^T);
-// transposed, g <- g - J^T k J M^-1 g. Each damper is one row, so each is a scalar.
+// transposed, g <- g - J^T k J M^-1 g.
 static void b3DiffDamp( const b3DiffSystem* sys, const b3DiffStepTrace* trace, double* u, bool transposed )
 {
 	for ( int d = 0; d < trace->damperCount; ++d )
 	{
-		b3DiffSystem one = *sys;
-		one.rows = trace->dampers + d;
-		one.rowCount = 1;
-		const b3DiffRow* row = one.rows;
-		double c = row->damping, k = b3DiffPairEntry( &one, row, row ), s;
+		const b3DiffRow* row = trace->dampers + d;
+		double c = row->damping;
+		double k = b3DiffPairEntry( sys, row, row, 0 );
 		if ( c <= 0.0 || k <= 0.0 )
 		{
 			continue;
 		}
 		double scale = c / ( 1.0 + c * k );
-		b3DiffRowsTimes( &one, 0, transposed, u, &s );
+		double s = 0.0;
+		b3DiffSliceTimes( sys, row, 1, 0, transposed, u, &s );
 		s *= scale;
-		b3DiffSubRowsTransposed( &one, 0, transposed == false, &s, u );
+		b3DiffAddSliceTransposed( sys, row, 1, 0, transposed == false, -1.0, &s, u );
 	}
 }
 
-// Soft position correction, reversed: the step moves x by -M^-1 D^T A^-1 G J dx, so the
-// error rows see gC = -G A^-T D M^-1 gDelta, and dx gets J^T gC. Adds into gx (6 per body).
-static void b3DiffCorrectionTransposed( const b3DiffSystem* sys, const double* gDelta, double* gx, double* scratch )
+static double b3DiffRowBiasRate( const b3DiffRow* row, double h )
 {
-	if ( sys->rowCount == 0 || sys->ok == false )
+	if ( row->biasRate > 0.0f )
+	{
+		return (double)row->biasRate;
+	}
+	if ( row->positionRate > 0.0f && row->massScale > 0.0f && h > 0.0 )
+	{
+		return (double)row->positionRate / ( h * (double)row->massScale );
+	}
+	return 0.0;
+}
+
+static double b3DiffSlideDotInvMass( const b3DiffSystem* sys, const b3DiffSlideManifold* sm, const double* g )
+{
+	double s = 0.0;
+	for ( int side = 0; side < 2; ++side )
+	{
+		int b = side == 0 ? sm->bodyA : sm->bodyB;
+		if ( b3DiffMovable( sys, b ) == false )
+		{
+			continue;
+		}
+		const float* sl = side == 0 ? sm->slipLinA : sm->slipLinB;
+		const float* sa = side == 0 ? sm->slipAngA : sm->slipAngB;
+		double vl[3], va[3];
+		b3DiffApplyInvMass( sys->bodies + b, g + 6 * b, g + 6 * b + 3, vl, va );
+		s += sl[0] * vl[0] + sl[1] * vl[1] + sl[2] * vl[2] + sa[0] * va[0] + sa[1] * va[1] + sa[2] * va[2];
+	}
+	return s;
+}
+
+static void b3DiffSlideAddImpulse( const b3DiffSystem* sys, const b3DiffSlideManifold* sm, double impulse, double* u )
+{
+	if ( impulse == 0.0 )
 	{
 		return;
 	}
-	b3DiffRowsTimes( sys, 1, true, gDelta, scratch );
-	b3DiffLuSolve( sys->luT, sys->pivT, sys->rowCount, scratch );
-	bool any = false;
-	for ( int r = 0; r < sys->rowCount; ++r )
+	for ( int side = 0; side < 2; ++side )
 	{
-		// b3DiffSubRowsTransposed subtracts, so pass +G y to add -G y.
-		scratch[r] *= sys->rows[r].positionRate;
-		any = any || scratch[r] != 0.0;
-	}
-	if ( any )
-	{
-		b3DiffSubRowsTransposed( sys, 0, false, scratch, gx );
-	}
-}
-
-// dtheta = 2 vec(dq * conj(q)); adds dL/dq for dL/dtheta = g.
-static void b3DiffAngleToQuatVjp( const double q[4], const double g[3], double gq[4] )
-{
-	const double u[3] = { q[0], q[1], q[2] }, w = q[3];
-	// d(theta) = 2 (w dv - dw u + u x dv)  =>  g.dtheta = dv.2(w g + g x u) - dw 2 (u.g)
-	double gxu[3] = { g[1] * u[2] - g[2] * u[1], g[2] * u[0] - g[0] * u[2], g[0] * u[1] - g[1] * u[0] };
-	for ( int k = 0; k < 3; ++k )
-	{
-		gq[k] += 2.0 * ( w * g[k] + gxu[k] );
-	}
-	gq[3] -= 2.0 * ( u[0] * g[0] + u[1] * g[1] + u[2] * g[2] );
-}
-
-// Row-major rotation matrix of unit quaternion (x, y, z, w)
-static void b3DiffQuatMatrix( const double q[4], double R[9] )
-{
-	const double x = q[0], y = q[1], z = q[2], w = q[3];
-	R[0] = 1 - 2 * ( y * y + z * z );
-	R[1] = 2 * ( x * y - w * z );
-	R[2] = 2 * ( x * z + w * y );
-	R[3] = 2 * ( x * y + w * z );
-	R[4] = 1 - 2 * ( x * x + z * z );
-	R[5] = 2 * ( y * z - w * x );
-	R[6] = 2 * ( x * z - w * y );
-	R[7] = 2 * ( y * z + w * x );
-	R[8] = 1 - 2 * ( x * x + y * y );
-}
-
-static void b3DiffMul3( const double* M, const double* v, double* out, bool transposed )
-{
-	for ( int r = 0; r < 3; ++r )
-	{
-		out[r] = transposed ? M[r] * v[0] + M[3 + r] * v[1] + M[6 + r] * v[2]
-							: M[3 * r] * v[0] + M[3 * r + 1] * v[1] + M[3 * r + 2] * v[2];
-	}
-}
-
-static bool b3DiffSolve3( const double* M, const double* b, double* x )
-{
-	const double c00 = M[4] * M[8] - M[5] * M[7], c01 = M[5] * M[6] - M[3] * M[8], c02 = M[3] * M[7] - M[4] * M[6];
-	const double det = M[0] * c00 + M[1] * c01 + M[2] * c02;
-	if ( fabs( det ) < 1e-300 )
-	{
-		return false;
-	}
-	const double inv[9] = {
-		c00, M[2] * M[7] - M[1] * M[8], M[1] * M[5] - M[2] * M[4], c01, M[0] * M[8] - M[2] * M[6],
-		M[2] * M[3] - M[0] * M[5], c02, M[1] * M[6] - M[0] * M[7], M[0] * M[4] - M[1] * M[3],
-	};
-	for ( int r = 0; r < 3; ++r )
-	{
-		x[r] = ( inv[3 * r] * b[0] + inv[3 * r + 1] * b[1] + inv[3 * r + 2] * b[2] ) / det;
-	}
-	return true;
-}
-
-// Jacobian of I (w2 - w1) + h w2 x I w2 in w2: I + h (skew(w2) I - skew(I w2)), local frame.
-static void b3DiffGyroJacobian( const float* Ilocal, const double w2[3], double h, double J[9] )
-{
-	double I[9], Iw[3];
-	for ( int k = 0; k < 9; ++k )
-	{
-		I[k] = Ilocal[k];
-	}
-	b3DiffMul3( I, w2, Iw, false );
-	for ( int c = 0; c < 3; ++c )
-	{
-		const double col[3] = { I[c], I[3 + c], I[6 + c] };
-		const double wxc[3] = { w2[1] * col[2] - w2[2] * col[1], w2[2] * col[0] - w2[0] * col[2], w2[0] * col[1] - w2[1] * col[0] };
-		for ( int r = 0; r < 3; ++r )
+		int b = side == 0 ? sm->bodyA : sm->bodyB;
+		if ( b3DiffMovable( sys, b ) == false )
 		{
-			J[3 * r + c] = I[3 * r + c] + h * wxc[r];
+			continue;
 		}
-	}
-	// - h skew(I w2)
-	J[1] -= h * -Iw[2];
-	J[2] -= h * Iw[1];
-	J[3] -= h * Iw[2];
-	J[5] -= h * -Iw[0];
-	J[6] -= h * -Iw[1];
-	J[7] -= h * Iw[0];
-}
-
-// Box3D's implicit gyroscopic step on world spin w (in place); returns the local w2 used.
-static void b3DiffGyroForward( const b3DiffBodyState* s, const double R[9], double h, double w[3], double w2Out[3] )
-{
-	double w1[3], w2[3], I[9], Iw[3], J[9], res[3], dx[3];
-	for ( int k = 0; k < 9; ++k )
-	{
-		I[k] = s->inertiaLocal[k];
-	}
-	b3DiffMul3( R, w, w1, true );
-	memcpy( w2, w1, sizeof( w2 ) );
-	for ( int it = 0; it < 4; ++it )
-	{
-		b3DiffMul3( I, w2, Iw, false );
-		double d[3] = { w2[0] - w1[0], w2[1] - w1[1], w2[2] - w1[2] }, Id[3];
-		b3DiffMul3( I, d, Id, false );
-		res[0] = Id[0] + h * ( w2[1] * Iw[2] - w2[2] * Iw[1] );
-		res[1] = Id[1] + h * ( w2[2] * Iw[0] - w2[0] * Iw[2] );
-		res[2] = Id[2] + h * ( w2[0] * Iw[1] - w2[1] * Iw[0] );
-		b3DiffGyroJacobian( s->inertiaLocal, w2, h, J );
-		if ( b3DiffSolve3( J, res, dx ) == false )
-		{
-			break;
-		}
+		const float* sl = side == 0 ? sm->slipLinA : sm->slipLinB;
+		const float* sa = side == 0 ? sm->slipAngA : sm->slipAngB;
+		double lin[3] = { sl[0] * impulse, sl[1] * impulse, sl[2] * impulse };
+		double ang[3] = { sa[0] * impulse, sa[1] * impulse, sa[2] * impulse };
+		double dl[3], da[3];
+		b3DiffApplyInvMass( sys->bodies + b, lin, ang, dl, da );
 		for ( int k = 0; k < 3; ++k )
 		{
-			w2[k] -= dx[k];
+			u[6 * b + k] += dl[k];
+			u[6 * b + 3 + k] += da[k];
 		}
 	}
-	memcpy( w2Out, w2, sizeof( w2 ) );
-	b3DiffMul3( R, w2, w, false );
 }
 
-// Reverse of the gyroscopic step: dw2 = J^-1 I dw1 (local), so g1 = I J^-T g2.
-static void b3DiffGyroVjp( const b3DiffBodyState* s, const double R[9], const double w2[3], double h, double g[3] )
+typedef struct b3DiffWarmEntry
 {
-	double J[9], JT[9], gl[3], y[3], I[9];
-	b3DiffGyroJacobian( s->inertiaLocal, w2, h, J );
-	for ( int r = 0; r < 3; ++r )
+	uint64_t key;
+	double grad;
+} b3DiffWarmEntry;
+
+static double b3DiffWarmLookup( const b3DiffWarmEntry* entries, int count, uint64_t key )
+{
+	if ( key == 0 )
 	{
-		for ( int c = 0; c < 3; ++c )
+		return 0.0;
+	}
+	for ( int i = 0; i < count; ++i )
+	{
+		if ( entries[i].key == key )
 		{
-			JT[3 * r + c] = J[3 * c + r];
-			I[3 * r + c] = s->inertiaLocal[3 * r + c];
+			return entries[i].grad;
 		}
 	}
-	b3DiffMul3( R, g, gl, true );
-	if ( b3DiffSolve3( JT, gl, y ) == false )
-	{
-		return;
-	}
-	b3DiffMul3( I, y, gl, false );
-	b3DiffMul3( R, gl, g, false );
+	return 0.0;
 }
 
-// q' = normalize(q + 0.5 * h * (w, 0) * q), quaternions x, y, z, w
-static void b3DiffIntegrateRotation( const double q[4], const double w[3], double h, double out[4] )
-{
-	const double hh = 0.5 * h;
-	double r[4] = {
-		q[0] + hh * ( w[0] * q[3] + w[1] * q[2] - w[2] * q[1] ),
-		q[1] + hh * ( w[1] * q[3] + w[2] * q[0] - w[0] * q[2] ),
-		q[2] + hh * ( w[2] * q[3] + w[0] * q[1] - w[1] * q[0] ),
-		q[3] - hh * ( w[0] * q[0] + w[1] * q[1] + w[2] * q[2] ),
-	};
-	double inv = 1.0 / sqrt( r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3] );
-	for ( int k = 0; k < 4; ++k )
-	{
-		out[k] = r[k] * inv;
-	}
-}
-
-// Given dL/dq', adds dL/dw into gw and replaces gq with dL/dq.
-static void b3DiffIntegrateRotationVjp( const double q[4], const double w[3], double h, double gq[4], double gw[3] )
-{
-	const double hh = 0.5 * h;
-	double r[4] = {
-		q[0] + hh * ( w[0] * q[3] + w[1] * q[2] - w[2] * q[1] ),
-		q[1] + hh * ( w[1] * q[3] + w[2] * q[0] - w[0] * q[2] ),
-		q[2] + hh * ( w[2] * q[3] + w[0] * q[1] - w[1] * q[0] ),
-		q[3] - hh * ( w[0] * q[0] + w[1] * q[1] + w[2] * q[2] ),
-	};
-	double inv = 1.0 / sqrt( r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3] );
-	double n[4], dot = 0.0;
-	for ( int k = 0; k < 4; ++k )
-	{
-		n[k] = r[k] * inv;
-		dot += gq[k] * n[k];
-	}
-	double g[4];
-	for ( int k = 0; k < 4; ++k )
-	{
-		g[k] = ( gq[k] - n[k] * dot ) * inv;
-	}
-	gw[0] += hh * ( g[0] * q[3] - g[1] * q[2] + g[2] * q[1] - g[3] * q[0] );
-	gw[1] += hh * ( g[0] * q[2] + g[1] * q[3] - g[2] * q[0] - g[3] * q[1] );
-	gw[2] += hh * ( -g[0] * q[1] + g[1] * q[0] + g[2] * q[3] - g[3] * q[2] );
-	gq[0] = g[0] + hh * ( g[1] * w[2] - g[2] * w[1] - g[3] * w[0] );
-	gq[1] = g[1] + hh * ( -g[0] * w[2] + g[2] * w[0] - g[3] * w[1] );
-	gq[2] = g[2] + hh * ( g[0] * w[1] - g[1] * w[0] - g[3] * w[2] );
-	gq[3] = g[3] + hh * ( g[0] * w[0] + g[1] * w[1] + g[2] * w[2] );
-}
-
-// v' = R(q) a; adds dL/dq for dL/dv' = g (q unit, x y z w)
-static void b3DiffRotateVjp( const double q[4], const float a[3], const double g[3], double gq[4] )
-{
-	const double u[3] = { q[0], q[1], q[2] }, w = q[3];
-	const double A[3] = { a[0], a[1], a[2] };
-	// v' = a + 2w (u x a) + 2 (u (u.a) - a (u.u))
-	double uxa[3] = { u[1] * A[2] - u[2] * A[1], u[2] * A[0] - u[0] * A[2], u[0] * A[1] - u[1] * A[0] };
-	double axg[3] = { A[1] * g[2] - A[2] * g[1], A[2] * g[0] - A[0] * g[2], A[0] * g[1] - A[1] * g[0] };
-	double gu = g[0] * u[0] + g[1] * u[1] + g[2] * u[2];
-	double ua = u[0] * A[0] + u[1] * A[1] + u[2] * A[2];
-	double ga = g[0] * A[0] + g[1] * A[1] + g[2] * A[2];
-	for ( int k = 0; k < 3; ++k )
-	{
-		gq[k] += 2.0 * w * axg[k] + 2.0 * ( gu * A[k] + ua * g[k] - 2.0 * ga * u[k] );
-	}
-	gq[3] += 2.0 * ( g[0] * uxa[0] + g[1] * uxa[1] + g[2] * uxa[2] );
-}
-
-void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg, b3DiffBodyGrad* grads, float* dForcesOut,
-						 float* dTorquesOut )
+static void b3DiffBackwardStepInternal( const b3DiffStepTrace* trace, float reg, b3DiffBodyGrad* grads,
+										float* dForcesOut, float* dTorquesOut, bool carryWarmIn,
+										const b3DiffWarmEntry* warmAfter, int warmAfterCount,
+										b3DiffWarmEntry** warmBeforeOut, int* warmBeforeCountOut )
 {
 	if ( trace == NULL || grads == NULL || trace->bodyCount <= 0 )
 	{
@@ -582,26 +489,34 @@ void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg, b3DiffBodyGrad
 	const int S = trace->subStepCount > 0 ? trace->subStepCount : 1;
 	const double h = (double)trace->dt / (double)S;
 	const int N = 6 * B;
+	const int K = trace->rowCount;
+	const int M = trace->slideCount;
 
 	b3DiffSystem sys;
 	b3DiffBuildSystem( &sys, trace, reg );
 
-	// Model forward pass, keeping each sub-step's velocities and rotations.
-	double* u = (double*)calloc( (size_t)( S + 1 ) * (size_t)N, sizeof( double ) );
+	const int scratchLen = K > 0 ? K : 1;
+	const int slideLen = M > 0 ? M : 1;
+	double* u = (double*)calloc( (size_t)N, sizeof( double ) );
+	double* uSolve = (double*)calloc( (size_t)S * (size_t)N, sizeof( double ) );
+	double* lam = (double*)calloc( (size_t)scratchLen, sizeof( double ) );
+	double* lamSlide = (double*)calloc( (size_t)slideLen, sizeof( double ) );
 	double* q = (double*)calloc( (size_t)( S + 1 ) * (size_t)( 4 * B ), sizeof( double ) );
-	double* scratch = (double*)calloc( (size_t)( trace->rowCount > 0 ? trace->rowCount : 1 ), sizeof( double ) );
+	double* gyro = (double*)calloc( (size_t)S * (size_t)( 3 * B ), sizeof( double ) );
 	double* gu = (double*)calloc( (size_t)N, sizeof( double ) );
 	double* gc = (double*)calloc( (size_t)( 3 * B ), sizeof( double ) );
 	double* gq = (double*)calloc( (size_t)( 4 * B ), sizeof( double ) );
-	double* gDelta = (double*)calloc( (size_t)N, sizeof( double ) );
 	double* gx = (double*)calloc( (size_t)N, sizeof( double ) );
-	double* gyro = (double*)calloc( (size_t)S * (size_t)( 3 * B ), sizeof( double ) );
-	double* gpos = (double*)calloc( (size_t)N, sizeof( double ) );
-	if ( !u || !q || !scratch || !gu || !gc || !gq || !gDelta || !gx || !gyro || !gpos )
+	double* glam = (double*)calloc( (size_t)scratchLen, sizeof( double ) );
+	double* glamSlide = (double*)calloc( (size_t)slideLen, sizeof( double ) );
+	double* s1 = (double*)calloc( (size_t)scratchLen, sizeof( double ) );
+	double* s2 = (double*)calloc( (size_t)scratchLen, sizeof( double ) );
+	if ( !u || !uSolve || !lam || !lamSlide || !q || !gyro || !gu || !gc || !gq || !gx || !glam || !glamSlide || !s1 || !s2 )
 	{
 		goto done;
 	}
 
+	// Nominal forward trajectory over S sub-steps (records q, gyro, and soft-solve velocity).
 	for ( int i = 0; i < B; ++i )
 	{
 		const b3DiffBodyState* s = trace->bodies + i;
@@ -617,9 +532,6 @@ void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg, b3DiffBodyGrad
 	}
 	for ( int st = 0; st < S; ++st )
 	{
-		double* u0 = u + (size_t)st * N;
-		double* u1 = u0 + N;
-		memcpy( u1, u0, (size_t)N * sizeof( double ) );
 		for ( int i = 0; i < B; ++i )
 		{
 			const b3DiffBodyState* s = trace->bodies + i;
@@ -633,25 +545,91 @@ void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg, b3DiffBodyGrad
 			b3DiffApplyInvMass( s, zero, tau, dummy, dw );
 			for ( int k = 0; k < 3; ++k )
 			{
-				u1[6 * i + k] = ld * u0[6 * i + k] + h * ( s->invMass * s->force[k] + s->gravityScale * trace->gravity[k] );
-				u1[6 * i + 3 + k] = ad * u0[6 * i + 3 + k] + h * dw[k];
+				u[6 * i + k] = ld * u[6 * i + k] + h * ( s->invMass * s->force[k] + s->gravityScale * trace->gravity[k] );
+				u[6 * i + 3 + k] = ad * u[6 * i + 3 + k] + h * dw[k];
 			}
 			if ( s->gyroscopic )
 			{
 				double R[9];
 				b3DiffQuatMatrix( q + (size_t)st * 4 * B + 4 * i, R );
-				b3DiffGyroForward( s, R, h, u1 + 6 * i + 3, gyro + ( (size_t)st * B + i ) * 3 );
+				b3DiffGyroForward( s, R, h, u + 6 * i + 3, gyro + ( (size_t)st * B + i ) * 3 );
 			}
 		}
-		b3DiffDamp( &sys, trace, u1, false );
-		b3DiffProject( &sys, u1, scratch );
+		b3DiffDamp( &sys, trace, u, false );
+		if ( st > 0 )
+		{
+			for ( int bi = 0; bi < sys.blockCount; ++bi )
+			{
+				const b3DiffBlock* blk = sys.blocks + bi;
+				if ( blk->flags & b3_diffRowWarmStart )
+				{
+					b3DiffAddSliceTransposed( &sys, trace->rows + blk->start, blk->count, 1, true, 1.0, lam + blk->start, u );
+				}
+			}
+			for ( int si = 0; si < M; ++si )
+			{
+				b3DiffSlideAddImpulse( &sys, trace->slides + si, lamSlide[si], u );
+			}
+		}
+		for ( int bi = 0; bi < sys.blockCount; ++bi )
+		{
+			const b3DiffBlock* blk = sys.blocks + bi;
+			if ( !( blk->flags & b3_diffRowSolve ) || !blk->solveOk )
+			{
+				continue;
+			}
+			const b3DiffRow* rows = trace->rows + blk->start;
+			const int colWhich = ( blk->flags & b3_diffRowCoupleInSolve ) ? 1 : 0;
+			b3DiffSliceTimes( &sys, rows, blk->count, 0, false, u, s1 );
+			b3DiffLuSolve( blk->luSolve, blk->pivSolve, blk->count, s1 );
+			for ( int r = 0; r < blk->count; ++r )
+			{
+				const double ms = (double)rows[r].massScale;
+				const double dlam = -ms * s1[r] - ( 1.0 - ms ) * lam[blk->start + r];
+				lam[blk->start + r] += dlam;
+				s2[r] = dlam;
+			}
+			b3DiffAddSliceTransposed( &sys, rows, blk->count, colWhich, true, 1.0, s2, u );
+		}
+		memcpy( uSolve + (size_t)st * N, u, (size_t)N * sizeof( double ) );
 		for ( int i = 0; i < B; ++i )
 		{
-			b3DiffIntegrateRotation( q + (size_t)st * 4 * B + 4 * i, u1 + 6 * i + 3, h, q + (size_t)( st + 1 ) * 4 * B + 4 * i );
+			b3DiffIntegrateRotation( q + (size_t)st * 4 * B + 4 * i, u + 6 * i + 3, h, q + (size_t)( st + 1 ) * 4 * B + 4 * i );
+		}
+		for ( int bi = 0; bi < sys.blockCount; ++bi )
+		{
+			const b3DiffBlock* blk = sys.blocks + bi;
+			if ( !( blk->flags & b3_diffRowRelax ) || !blk->relaxOk )
+			{
+				continue;
+			}
+			const b3DiffRow* rows = trace->rows + blk->start;
+			b3DiffSliceTimes( &sys, rows, blk->count, 0, false, u, s1 );
+			b3DiffLuSolve( blk->luRelax, blk->pivRelax, blk->count, s1 );
+			for ( int r = 0; r < blk->count; ++r )
+			{
+				const double dlam = -s1[r];
+				lam[blk->start + r] += dlam;
+				s2[r] = dlam;
+			}
+			b3DiffAddSliceTransposed( &sys, rows, blk->count, 1, true, 1.0, s2, u );
+		}
+		for ( int si = 0; si < M; ++si )
+		{
+			const b3DiffSlideManifold* sm = trace->slides + si;
+			double totalN = 0.0;
+			for ( int r = sm->normalStart; r < sm->normalStart + sm->normalCount && r < K; ++r )
+			{
+				totalN += lam[r];
+			}
+			const double newFric = -(double)sm->mu * totalN;
+			const double dFric = newFric - lamSlide[si];
+			lamSlide[si] = newFric;
+			b3DiffSlideAddImpulse( &sys, sm, dFric, u );
 		}
 	}
 
-	// Seed: position output is the origin, p = c - R(q) localCenter.
+	// Seed output adjoints: p = c - R(q) localCenter.
 	for ( int i = 0; i < B; ++i )
 	{
 		const b3DiffBodyGrad* g = grads + i;
@@ -669,25 +647,104 @@ void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg, b3DiffBodyGrad
 		b3DiffRotateVjp( q + (size_t)S * 4 * B + 4 * i, trace->bodies[i].localCenter, mgp, gq + 4 * i );
 	}
 
+	// Seed warm-start impulse adjoints coming back from the next step in a rollout.
+	if ( warmAfter != NULL && warmAfterCount > 0 )
+	{
+		for ( int r = 0; r < K; ++r )
+		{
+			glam[r] = b3DiffWarmLookup( warmAfter, warmAfterCount, trace->rows[r].key );
+		}
+		for ( int si = 0; si < M; ++si )
+		{
+			glamSlide[si] = b3DiffWarmLookup( warmAfter, warmAfterCount, trace->slides[si].key );
+		}
+	}
+
+	// Reverse pass over sub-steps S-1 .. 0.
 	for ( int st = S - 1; st >= 0; --st )
 	{
-		const double* u1 = u + (size_t)( st + 1 ) * N;
+		// 5b. Reverse Coulomb sliding friction in Relax:
+		//     newFric = -mu * sum(lam_n), u' = u + M^-1 J_slip^T (newFric - lamSlide), lamSlide' = newFric.
+		for ( int si = M - 1; si >= 0; --si )
+		{
+			const b3DiffSlideManifold* sm = trace->slides + si;
+			const double gUdot = b3DiffSlideDotInvMass( &sys, sm, gu );
+			const double gNewFric = glamSlide[si] + gUdot;
+			const double dN = -(double)sm->mu * gNewFric;
+			for ( int r = sm->normalStart; r < sm->normalStart + sm->normalCount && r < K; ++r )
+			{
+				glam[r] += dN;
+			}
+			glamSlide[si] = -gUdot;
+		}
+
+		// 5a. Reverse Relax (blocks in reverse order).
+		for ( int bi = sys.blockCount - 1; bi >= 0; --bi )
+		{
+			const b3DiffBlock* blk = sys.blocks + bi;
+			if ( !( blk->flags & b3_diffRowRelax ) || !blk->relaxOk )
+			{
+				continue;
+			}
+			const b3DiffRow* rows = trace->rows + blk->start;
+			b3DiffSliceTimes( &sys, rows, blk->count, 1, true, gu, s1 );
+			for ( int r = 0; r < blk->count; ++r )
+			{
+				s1[r] += glam[blk->start + r];
+			}
+			b3DiffLuSolve( blk->luRelaxT, blk->pivRelaxT, blk->count, s1 );
+			b3DiffAddSliceTransposed( &sys, rows, blk->count, 0, false, -1.0, s1, gu );
+		}
+
+		// 4. Reverse IntegratePositions: c_{st+1} = c_st + h v_solve, q_{st+1} = integrate(q_st, w_solve, h).
+		const double* us = uSolve + (size_t)st * N;
 		for ( int i = 0; i < B; ++i )
 		{
-			// q_{st+1} = integrate(q_st, w_{st+1} + delta_ang / h)
-			// c_{st+1} = c_st + h v_{st+1} + delta_lin, delta = soft correction of (c_st, q_st)
 			double gw[3] = { 0.0, 0.0, 0.0 };
-			b3DiffIntegrateRotationVjp( q + (size_t)st * 4 * B + 4 * i, u1 + 6 * i + 3, h, gq + 4 * i, gw );
+			b3DiffIntegrateRotationVjp( q + (size_t)st * 4 * B + 4 * i, us + 6 * i + 3, h, gq + 4 * i, gw );
 			for ( int k = 0; k < 3; ++k )
 			{
-				gpos[6 * i + 3 + k] = gw[k];
-				gpos[6 * i + k] = h * gc[3 * i + k];
-				gDelta[6 * i + k] = gc[3 * i + k];
-				gDelta[6 * i + 3 + k] = gw[k] / h;
+				gu[6 * i + k] += h * gc[3 * i + k];
+				gu[6 * i + 3 + k] += gw[k];
 			}
 		}
+
+		// 3. Reverse biased soft Solve (blocks in reverse order, differentiating C(x) bias & impulseScale).
 		memset( gx, 0, (size_t)N * sizeof( double ) );
-		b3DiffCorrectionTransposed( &sys, gDelta, gx, scratch );
+		for ( int bi = sys.blockCount - 1; bi >= 0; --bi )
+		{
+			const b3DiffBlock* blk = sys.blocks + bi;
+			if ( !( blk->flags & b3_diffRowSolve ) || !blk->solveOk )
+			{
+				continue;
+			}
+			const b3DiffRow* rows = trace->rows + blk->start;
+			const int colWhich = ( blk->flags & b3_diffRowCoupleInSolve ) ? 1 : 0;
+			b3DiffSliceTimes( &sys, rows, blk->count, colWhich, true, gu, s1 );
+			for ( int r = 0; r < blk->count; ++r )
+			{
+				const double gdlam = glam[blk->start + r] + s1[r];
+				const double ms = (double)rows[r].massScale;
+				s2[r] = ms * gdlam;
+				glam[blk->start + r] -= ( 1.0 - ms ) * gdlam;
+			}
+			b3DiffLuSolve( blk->luSolveT, blk->pivSolveT, blk->count, s2 );
+			b3DiffAddSliceTransposed( &sys, rows, blk->count, 0, false, -1.0, s2, gu );
+			bool hasBias = false;
+			for ( int r = 0; r < blk->count; ++r )
+			{
+				const double br = b3DiffRowBiasRate( rows + r, h );
+				s1[r] = br * s2[r];
+				if ( s1[r] != 0.0 )
+				{
+					hasBias = true;
+				}
+			}
+			if ( hasBias )
+			{
+				b3DiffAddSliceTransposed( &sys, rows, blk->count, 0, false, -1.0, s1, gx );
+			}
+		}
 		for ( int i = 0; i < B; ++i )
 		{
 			for ( int k = 0; k < 3; ++k )
@@ -696,15 +753,33 @@ void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg, b3DiffBodyGrad
 			}
 			b3DiffAngleToQuatVjp( q + (size_t)st * 4 * B + 4 * i, gx + 6 * i + 3, gq + 4 * i );
 		}
-		// Velocity carries on through the relax pass (P); positions moved with the soft
-		// solve's velocity.
-		b3DiffProjectTransposed( &sys, gu, scratch );
-		b3DiffSoftProjectTransposed( &sys, gpos, scratch );
-		for ( int k = 0; k < N; ++k )
+
+		// 2. Reverse WarmStart (sub-step impulses propagate backward to sub-step st-1, and on st==0 to previous step).
+		if ( st > 0 || carryWarmIn )
 		{
-			gu[k] += gpos[k];
+			for ( int bi = 0; bi < sys.blockCount; ++bi )
+			{
+				const b3DiffBlock* blk = sys.blocks + bi;
+				if ( !( blk->flags & b3_diffRowWarmStart ) )
+				{
+					continue;
+				}
+				b3DiffSliceTimes( &sys, trace->rows + blk->start, blk->count, 1, true, gu, s1 );
+				for ( int r = 0; r < blk->count; ++r )
+				{
+					glam[blk->start + r] += s1[r];
+				}
+			}
+			for ( int si = 0; si < M; ++si )
+			{
+				glamSlide[si] += b3DiffSlideDotInvMass( &sys, trace->slides + si, gu );
+			}
 		}
+
+		// 1b. Reverse cross-slip damper.
 		b3DiffDamp( &sys, trace, gu, true );
+
+		// 1a. Reverse IntegrateVelocities (gyro, forces, torques, damping).
 		for ( int i = 0; i < B; ++i )
 		{
 			const b3DiffBodyState* s = trace->bodies + i;
@@ -745,6 +820,36 @@ void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg, b3DiffBodyGrad
 		}
 	}
 
+	if ( carryWarmIn && warmBeforeOut != NULL && warmBeforeCountOut != NULL )
+	{
+		const int total = K + M;
+		b3DiffWarmEntry* out = total > 0 ? (b3DiffWarmEntry*)calloc( (size_t)total, sizeof( b3DiffWarmEntry ) ) : NULL;
+		int n = 0;
+		if ( out != NULL )
+		{
+			for ( int r = 0; r < K; ++r )
+			{
+				if ( trace->rows[r].key != 0 && glam[r] != 0.0 )
+				{
+					out[n].key = trace->rows[r].key;
+					out[n].grad = glam[r];
+					++n;
+				}
+			}
+			for ( int si = 0; si < M; ++si )
+			{
+				if ( trace->slides[si].key != 0 && glamSlide[si] != 0.0 )
+				{
+					out[n].key = trace->slides[si].key;
+					out[n].grad = glamSlide[si];
+					++n;
+				}
+			}
+		}
+		*warmBeforeOut = out;
+		*warmBeforeCountOut = n;
+	}
+
 	// c_0 = p_0 + R(q_0) localCenter
 	for ( int i = 0; i < B; ++i )
 	{
@@ -764,16 +869,49 @@ void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg, b3DiffBodyGrad
 
 done:
 	free( u );
+	free( uSolve );
+	free( lam );
+	free( lamSlide );
 	free( q );
-	free( scratch );
+	free( gyro );
 	free( gu );
 	free( gc );
 	free( gq );
-	free( gDelta );
 	free( gx );
-	free( gyro );
-	free( gpos );
+	free( glam );
+	free( glamSlide );
+	free( s1 );
+	free( s2 );
 	b3DiffFreeSystem( &sys );
+}
+
+void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg, b3DiffBodyGrad* grads, float* dForcesOut,
+						 float* dTorquesOut )
+{
+	b3DiffBackwardStepInternal( trace, reg, grads, dForcesOut, dTorquesOut, false, NULL, 0, NULL, NULL );
+}
+
+void b3DiffBackwardRollout( const b3DiffStepTrace* const* traces, int stepCount, float reg,
+							b3DiffBodyGrad* gradsInOut, float* dForcesOut, float* dTorquesOut )
+{
+	if ( traces == NULL || stepCount <= 0 || gradsInOut == NULL )
+	{
+		return;
+	}
+	b3DiffWarmEntry* warm = NULL;
+	int warmCount = 0;
+	for ( int s = stepCount - 1; s >= 0; --s )
+	{
+		b3DiffWarmEntry* nextWarm = NULL;
+		int nextWarmCount = 0;
+		const bool carryIn = ( s > 0 );
+		b3DiffBackwardStepInternal( traces[s], reg, gradsInOut, dForcesOut, dTorquesOut, carryIn, warm, warmCount,
+									carryIn ? &nextWarm : NULL, carryIn ? &nextWarmCount : NULL );
+		free( warm );
+		warm = nextWarm;
+		warmCount = nextWarmCount;
+	}
+	free( warm );
 }
 
 void b3DiffStepJacobian( const b3DiffStepTrace* trace, float reg,

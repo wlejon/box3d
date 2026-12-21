@@ -69,6 +69,15 @@ typedef struct b3DiffBodyState
 	float angVel1[3];
 } b3DiffBodyState;
 
+/// Row participation flags for Box3D's ordered soft-solve / relax stages.
+enum b3DiffRowFlags
+{
+	b3_diffRowSolve = 1u << 0,
+	b3_diffRowRelax = 1u << 1,
+	b3_diffRowCoupleInSolve = 1u << 2,
+	b3_diffRowWarmStart = 1u << 3,
+};
+
 /// One velocity constraint row between two traced bodies (index -1: untraced or static).
 /// The row is J v = linA.vA + angA.wA + linB.vB + angB.wB. `couple*` hold the D row for a
 /// sliding contact's normal row (J plus the friction it brings); otherwise they equal J.
@@ -81,12 +90,35 @@ typedef struct b3DiffRow
 	/// Fraction of this row's position error Box3D's soft solve removes per sub-step
 	/// (h * massScale * biasRate of the row's softness); 0 for friction rows.
 	float positionRate;
+	/// Softness biasRate (omega / a1) applied to position error C(x) in the biased solve.
+	float biasRate;
 	/// massScale of the row's softness (1 for rigid rows): the biased solve removes only this
 	/// share of the row's velocity before positions move; the relax pass removes the rest.
 	float massScale;
 	/// Dampers only: impulse per unit of row velocity (the turn of sliding friction).
 	float damping;
+	/// Sequential Gauss-Seidel block id: rows sharing `blockId` are solved together as one
+	/// coupled 1x1, 2x2, or 3x3 block; distinct blocks run in ascending order.
+	int blockId;
+	/// Bitmask of `b3DiffRowFlags`.
+	uint8_t flags;
+	/// Stable per-constraint row identity used to carry warm-start impulse adjoints across steps.
+	uint64_t key;
 } b3DiffRow;
+
+/// One sliding contact manifold whose tangential friction impulse equals
+/// `-mu * sum(normalImpulse)` along the slip direction `J_slip`, applied in Relax and
+/// warm-started across sub-steps/steps.
+typedef struct b3DiffSlideManifold
+{
+	int bodyA;
+	int bodyB;
+	int normalStart;
+	int normalCount;
+	float mu;
+	float slipLinA[3], slipAngA[3], slipLinB[3], slipAngB[3];
+	uint64_t key;
+} b3DiffSlideManifold;
 
 typedef struct b3DiffStepTrace
 {
@@ -103,6 +135,10 @@ typedef struct b3DiffStepTrace
 	int damperCount;
 	int damperCapacity;
 	b3DiffRow* dampers;
+	/// Sliding manifolds whose total normal impulse drives tangential Coulomb friction.
+	int slideCount;
+	int slideCapacity;
+	b3DiffSlideManifold* slides;
 	int contactPointCount;	  // active normal rows
 	int stickingManifoldCount;
 	int slidingManifoldCount;
@@ -133,6 +169,11 @@ B3_API void b3DiffCaptureStep( b3WorldId worldId, const b3BodyId* bodyIds, int b
 /// diagonal, relative to its largest entry (1e-6 when <= 0).
 B3_API void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg, b3DiffBodyGrad* gradsInOut,
 								float* dForcesOut, float* dTorquesOut );
+
+/// Reverse pass through a sequence of `stepCount` consecutive captured steps (`traces[0..stepCount-1]`),
+/// carrying warm-start constraint impulse adjoints across step boundaries by stable row key.
+B3_API void b3DiffBackwardRollout( const b3DiffStepTrace* const* traces, int stepCount, float reg,
+								   b3DiffBodyGrad* gradsInOut, float* dForcesOut, float* dTorquesOut );
 
 /// Dense analytical Jacobian of one captured Box3D step over the 13*bodyCount state
 /// [pos(3), quat(4), linVel(3), angVel(3)] per body:
