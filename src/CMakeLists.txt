@@ -31,6 +31,7 @@ set(BOX3D_SOURCE_FILES
 	core.h
 	ctz.h
 	diff.c
+	diff_backward.c
 	distance_joint.c
 	distance.c
 	dynamic_tree.c

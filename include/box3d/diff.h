@@ -1,10 +1,39 @@
 // SPDX-FileCopyrightText: 2026 Erin Catto
 // SPDX-License-Identifier: MIT
 //
-// Differentiable Box3D active-set implicit KKT/LCP adjoint extension.
-// Captures pre/post body kinematics, active contact manifolds, and active bilateral
-// joints around a real `b3World_Step`, and computes exact reverse-mode gradients
-// wrt initial body pose/velocity and applied forces/torques.
+// Gradients through one Box3D step.
+//
+// b3DiffCaptureStep runs a real b3World_Step and records what the gradient needs: each
+// traced body's state before and after, and the constraints that acted during the step
+// (contact points that carried normal impulse in the final sub-step, per-manifold friction
+// classified as sticking or sliding, and rigid joints).
+//
+// b3DiffBackwardStep differentiates a linear model of that step, unrolled over the same
+// sub-steps Box3D takes:
+//   v  <- damping * v + h * (invMass * force + gravity)      (Box3D's velocity integration,
+//                                                           with its implicit gyroscopic step)
+//   v  <- P v                                               (active constraints, see below)
+//   c  <- c + h * vs, q <- normalize(q + 0.5 h (ws, 0) q)    (Box3D's position integration)
+// where (vs, ws) = the soft solve's velocity, before the relax pass: P with each row's
+// removal scaled by its massScale.
+//   x  <- x - M^-1 D^T (J M^-1 D^T)^-1 G J dx                 (soft position correction)
+// where G holds each row's per-sub-step correction rate from its softness, as Box3D's
+// biased solve moves positions before the relax pass removes the bias velocity.
+// P removes the velocity each active row forbids. Normal rows, joint rows, sticking
+// friction rows and twist friction rows are equalities (J v = 0). A sliding manifold's
+// friction is mu times each normal impulse along the slip direction, so those normal rows
+// push along (n - mu * slip): P = I - M^-1 D^T (J M^-1 D^T)^-1 J with D = J except on those
+// rows. The slip direction turns toward a push across it, which acts as a damper across
+// the slip, applied just before P.
+//
+// What the model holds fixed, so the gradient ignores it: which constraints are active,
+// contact points, normals, joint frames and world inertia (taken at the start of the step);
+// warm starting and the contact push-out speed limit; a contact lifting off (a body moved
+// away from a surface falls back, which this linear model does not see), restitution,
+// rolling resistance, speed clamps, joint limits, motors and springs. Bodies that are not traced are
+// treated as immovable. Joint types without a rigid model here (wheel, motor, parallel,
+// mover, pogo, motion lock, tire, and spring-enabled distance joints) are left out and
+// counted in unmodeledJointCount.
 #pragma once
 
 #include "base.h"
@@ -21,46 +50,43 @@ typedef struct b3DiffBodyState
 	b3BodyId bodyId;
 	bool isDynamic;
 	float invMass;
-	float invIWorld[9]; // row-major 3x3 world inverse inertia tensor
+	float invIWorld[9];	  // row-major world inverse inertia at the start of the step
+	float localCenter[3]; // centre of mass in body coordinates
+	float inertiaLocal[9]; // row-major, about the centre of mass
+	bool gyroscopic;	   // Box3D applies implicit gyroscopic torque (anisotropic inertia)
 	float linearDamping;
 	float angularDamping;
 	float gravityScale;
-	float pos0[3];
+	float force[3];	 // applied for the step
+	float torque[3];
+	float pos0[3]; // body origin
 	float quat0[4]; // x, y, z, w
-	float linVel0[3];
+	float linVel0[3]; // centre of mass velocity
 	float angVel0[3];
 	float pos1[3];
-	float quat1[4]; // x, y, z, w
+	float quat1[4];
 	float linVel1[3];
 	float angVel1[3];
 } b3DiffBodyState;
 
-typedef struct b3DiffContact
+/// One velocity constraint row between two traced bodies (index -1: untraced or static).
+/// The row is J v = linA.vA + angA.wA + linB.vB + angB.wB. `couple*` hold the D row for a
+/// sliding contact's normal row (J plus the friction it brings); otherwise they equal J.
+typedef struct b3DiffRow
 {
-	int bodyA; // index in trace->bodies, or -1 if static/untraced
-	int bodyB; // index in trace->bodies, or -1 if static/untraced
-	float rA[3];
-	float rB[3];
-	float normal[3];
-	float tangent1[3];
-	float tangent2[3];
-	float normalImpulse;
-	float frictionImpulse1;
-	float frictionImpulse2;
-	float friction;
-	float restitution;
-	float separation;
-} b3DiffContact;
-
-typedef struct b3DiffJoint
-{
-	int bodyA; // index in trace->bodies, or -1 if static/untraced
-	int bodyB; // index in trace->bodies, or -1 if static/untraced
-	b3JointType type;
-	float rA[3];
-	float rB[3];
-	float axis[3];
-} b3DiffJoint;
+	int bodyA;
+	int bodyB;
+	float linA[3], angA[3], linB[3], angB[3];
+	float coupleLinA[3], coupleAngA[3], coupleLinB[3], coupleAngB[3];
+	/// Fraction of this row's position error Box3D's soft solve removes per sub-step
+	/// (h * massScale * biasRate of the row's softness); 0 for friction rows.
+	float positionRate;
+	/// massScale of the row's softness (1 for rigid rows): the biased solve removes only this
+	/// share of the row's velocity before positions move; the relax pass removes the rest.
+	float massScale;
+	/// Dampers only: impulse per unit of row velocity (the turn of sliding friction).
+	float damping;
+} b3DiffRow;
 
 typedef struct b3DiffStepTrace
 {
@@ -69,12 +95,19 @@ typedef struct b3DiffStepTrace
 	float gravity[3];
 	int bodyCount;
 	b3DiffBodyState* bodies;
-	int contactCount;
-	int contactCapacity;
-	b3DiffContact* contacts;
-	int jointCount;
-	int jointCapacity;
-	b3DiffJoint* joints;
+	int rowCount;
+	int rowCapacity;
+	b3DiffRow* rows;
+	/// Rows applied as implicit dampers before the projection, one per sliding manifold:
+	/// u <- u - M^-1 J^T (c / (1 + c J M^-1 J^T)) J u, c = damping.
+	int damperCount;
+	int damperCapacity;
+	b3DiffRow* dampers;
+	int contactPointCount;	  // active normal rows
+	int stickingManifoldCount;
+	int slidingManifoldCount;
+	int jointCount;			  // joints with a rigid model
+	int unmodeledJointCount;  // joints touching traced bodies with no model
 } b3DiffStepTrace;
 
 typedef struct b3DiffBodyGrad
@@ -88,20 +121,18 @@ typedef struct b3DiffBodyGrad
 B3_API void b3DiffStepTrace_Init( b3DiffStepTrace* trace );
 B3_API void b3DiffStepTrace_Destroy( b3DiffStepTrace* trace );
 
-/// Captures pre-step body states, applies optional per-body constant forces (3*bodyCount)
-/// and torques (3*bodyCount), steps the real Box3D world, and records post-step states,
-/// active contact manifolds, and active bilateral joints.
-B3_API void b3DiffCaptureStep( b3WorldId worldId, const b3BodyId* bodyIds, int bodyCount,
-	float dt, int subStepCount, const float* forcesOpt, const float* torquesOpt,
-	b3DiffStepTrace* traceOut );
+/// Applies optional constant forces and torques (3 * bodyCount each, to dynamic bodies),
+/// steps the world with b3World_Step(dt, subStepCount), and records the trace. Invalid
+/// body ids are kept in place as immovable entries.
+B3_API void b3DiffCaptureStep( b3WorldId worldId, const b3BodyId* bodyIds, int bodyCount, float dt, int subStepCount,
+							   const float* forcesOpt, const float* torquesOpt, b3DiffStepTrace* traceOut );
 
-/// Reverse-mode implicit KKT/LCP adjoint pass through one captured Box3D step.
-/// `gradsInOut` (length `trace->bodyCount`) holds incoming `dL/d(state1)` on entry
-/// and is overwritten with outgoing `dL/d(state0)` on return.
-/// If non-NULL, `dForcesOut` / `dTorquesOut` (length `3*bodyCount`) accumulate
-/// `dL/d(force)` and `dL/d(torque)`.
-B3_API void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg,
-	b3DiffBodyGrad* gradsInOut, float* dForcesOut, float* dTorquesOut );
+/// Reverse pass through one captured step. `gradsInOut` (bodyCount entries) holds dL/d(state
+/// after) on entry and dL/d(state before) on return. dForcesOut and dTorquesOut, when given,
+/// are accumulated into (3 * bodyCount each). `reg` is added to the constraint system's
+/// diagonal, relative to its largest entry (1e-6 when <= 0).
+B3_API void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg, b3DiffBodyGrad* gradsInOut,
+								float* dForcesOut, float* dTorquesOut );
 
 #ifdef __cplusplus
 }
