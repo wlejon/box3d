@@ -394,11 +394,44 @@ static void b3DesTree( b3SnapReader* r, b3DynamicTree* tree )
 	b3SnapR_Bytes( r, tree->proxies, proxyCapacity * (int)sizeof( b3TreeProxy ) );
 }
 
+static void b3ZeroSurfaceMaterialPadding( b3SurfaceMaterial* m )
+{
+	if ( sizeof( b3SurfaceMaterial ) > offsetof( b3SurfaceMaterial, customColor ) + sizeof( m->customColor ) )
+	{
+		memset( (uint8_t*)&m->customColor + sizeof( m->customColor ), 0,
+				sizeof( b3SurfaceMaterial ) - offsetof( b3SurfaceMaterial, customColor ) - sizeof( m->customColor ) );
+	}
+}
+
+static void b3ZeroFilterPadding( b3Filter* f )
+{
+	if ( sizeof( b3Filter ) > offsetof( b3Filter, groupIndex ) + sizeof( f->groupIndex ) )
+	{
+		memset( (uint8_t*)&f->groupIndex + sizeof( f->groupIndex ), 0,
+				sizeof( b3Filter ) - offsetof( b3Filter, groupIndex ) - sizeof( f->groupIndex ) );
+	}
+}
+
 // Solver set: setIndex + 4 arrays (note: contactIndices is int array, not contactSims)
 static void b3SerSolverSet( b3RecBuffer* buf, const b3SolverSet* set )
 {
 	b3SnapW_I32( buf, set->setIndex );
-	b3SerPodArray( buf, set->bodySims );
+	b3SnapW_I32( buf, set->bodySims.count );
+	for ( int i = 0; i < set->bodySims.count; ++i )
+	{
+		b3BodySim sim = set->bodySims.data[i];
+		if ( offsetof( b3BodySim, center0 ) > offsetof( b3BodySim, rotation0 ) + sizeof( sim.rotation0 ) )
+		{
+			memset( (uint8_t*)&sim.rotation0 + sizeof( sim.rotation0 ), 0,
+					offsetof( b3BodySim, center0 ) - offsetof( b3BodySim, rotation0 ) - sizeof( sim.rotation0 ) );
+		}
+		if ( sizeof( b3BodySim ) > offsetof( b3BodySim, bodyId ) + sizeof( sim.bodyId ) )
+		{
+			memset( (uint8_t*)&sim.bodyId + sizeof( sim.bodyId ), 0,
+					sizeof( b3BodySim ) - offsetof( b3BodySim, bodyId ) - sizeof( sim.bodyId ) );
+		}
+		b3SnapW_Bytes( buf, &sim, (int)sizeof( b3BodySim ) );
+	}
 	b3SerPodArray( buf, set->bodyStates );
 	b3SerPodArray( buf, set->jointSims );
 	b3SerPodArray( buf, set->contactIndices );
@@ -558,12 +591,20 @@ static void b3SerShapes( b3RecBuffer* buf, b3World* world, b3Recording* rec )
 		b3Shape shape = world->shapes.data[i];
 		bool isLive = ( shape.id == i );
 
-		// Null out pointer fields and zero the geometry union so both live and free
-		// shapes emit deterministic, pointer-free bytes (geometry is written below).
+		// Null out pointer fields and zero all internal padding + geometry union so both live
+		// and free shapes emit deterministic, pointer-free bytes (geometry is written below).
+		if ( offsetof( b3Shape, material ) > offsetof( b3Shape, materialCount ) + sizeof( shape.materialCount ) )
+		{
+			memset( (uint8_t*)&shape.materialCount + sizeof( shape.materialCount ), 0,
+					offsetof( b3Shape, material ) - offsetof( b3Shape, materialCount ) - sizeof( shape.materialCount ) );
+		}
+		b3ZeroSurfaceMaterialPadding( &shape.material );
 		shape.materials = NULL;
+		b3ZeroFilterPadding( &shape.filter );
 		shape.userData = NULL;
 		shape.userShape = NULL;
-		memset( &shape.capsule, 0, sizeof( b3Shape ) - offsetof( b3Shape, capsule ) );
+		memset( (uint8_t*)&shape.flags + sizeof( shape.flags ), 0,
+				sizeof( b3Shape ) - offsetof( b3Shape, flags ) - sizeof( shape.flags ) );
 		b3SnapW_Bytes( buf, &shape, sizeof( b3Shape ) );
 
 		if ( !isLive )
@@ -580,7 +621,12 @@ static void b3SerShapes( b3RecBuffer* buf, b3World* world, b3Recording* rec )
 		if ( src->materials != NULL )
 		{
 			b3SnapW_I32( buf, src->materialCount );
-			b3SnapW_Bytes( buf, src->materials, src->materialCount * (int)sizeof( b3SurfaceMaterial ) );
+			for ( int m = 0; m < src->materialCount; ++m )
+			{
+				b3SurfaceMaterial mat = src->materials[m];
+				b3ZeroSurfaceMaterialPadding( &mat );
+				b3SnapW_Bytes( buf, &mat, (int)sizeof( b3SurfaceMaterial ) );
+			}
 		}
 		else
 		{
@@ -856,14 +902,33 @@ static void b3SerContacts( b3RecBuffer* buf, b3World* world )
 		const b3Contact* c = world->contacts.data + i;
 		bool isLive = ( c->contactId == i );
 
-		// Write raw struct with pointer fields zeroed
+		// Write raw struct with pointer fields and padding zeroed
 		b3Contact copy = *c;
 		copy.manifolds = NULL;
-		if ( copy.flags & b3_simMeshContact )
+		if ( offsetof( b3Contact, manifolds ) > offsetof( b3Contact, flags ) + sizeof( copy.flags ) )
+		{
+			memset( (uint8_t*)&copy.flags + sizeof( copy.flags ), 0,
+					offsetof( b3Contact, manifolds ) - offsetof( b3Contact, flags ) - sizeof( copy.flags ) );
+		}
+		if ( !isLive )
+		{
+			memset( &copy.convexContact, 0, sizeof( copy.meshContact ) );
+		}
+		else if ( copy.flags & b3_simMeshContact )
 		{
 			copy.meshContact.triangleCache.data = NULL;
 			copy.meshContact.triangleCache.count = 0;
 			copy.meshContact.triangleCache.capacity = 0;
+		}
+		else if ( sizeof( copy.meshContact ) > sizeof( copy.convexContact ) )
+		{
+			memset( (uint8_t*)&copy.convexContact + sizeof( copy.convexContact ), 0,
+					sizeof( copy.meshContact ) - sizeof( copy.convexContact ) );
+		}
+		if ( sizeof( b3Contact ) > offsetof( b3Contact, generation ) + sizeof( copy.generation ) )
+		{
+			memset( (uint8_t*)&copy.generation + sizeof( copy.generation ), 0,
+					sizeof( b3Contact ) - offsetof( b3Contact, generation ) - sizeof( copy.generation ) );
 		}
 		b3SnapW_Bytes( buf, &copy, sizeof( b3Contact ) );
 
@@ -1075,7 +1140,7 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 		b3SerSolverSet( buf, b3GetSolverSet( world, i ) );
 	}
 
-	// Sparse body array (userData is host wiring, zero it on the copy)
+	// Sparse body array (userData is host wiring, zero it + trailing padding on the copy)
 	{
 		int bodyCount = world->bodies.count;
 		b3SnapW_I32( buf, bodyCount );
@@ -1083,6 +1148,12 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 		{
 			b3Body elem = world->bodies.data[i];
 			elem.userData = NULL;
+			elem.bodyMoveIndex = B3_NULL_INDEX;
+			if ( sizeof( b3Body ) > offsetof( b3Body, generation ) + sizeof( elem.generation ) )
+			{
+				memset( (uint8_t*)&elem.generation + sizeof( elem.generation ), 0,
+						sizeof( b3Body ) - offsetof( b3Body, generation ) - sizeof( elem.generation ) );
+			}
 			b3SnapW_Bytes( buf, &elem, sizeof( b3Body ) );
 		}
 	}
@@ -1095,7 +1166,7 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 	// Contact sparse array with manifold and mesh triangleCache
 	b3SerContacts( buf, world );
 
-	// Joint sparse array (userData scrubbed)
+	// Joint sparse array (userData + trailing padding scrubbed)
 	{
 		int jointCount = world->joints.count;
 		b3SnapW_I32( buf, jointCount );
@@ -1103,6 +1174,11 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 		{
 			b3Joint elem = world->joints.data[i];
 			elem.userData = NULL;
+			if ( sizeof( b3Joint ) > offsetof( b3Joint, collideConnected ) + sizeof( elem.collideConnected ) )
+			{
+				memset( (uint8_t*)&elem.collideConnected + sizeof( elem.collideConnected ), 0,
+						sizeof( b3Joint ) - offsetof( b3Joint, collideConnected ) - sizeof( elem.collideConnected ) );
+			}
 			b3SnapW_Bytes( buf, &elem, sizeof( b3Joint ) );
 		}
 	}
