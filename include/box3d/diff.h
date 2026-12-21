@@ -142,6 +142,22 @@ B3_API void b3DiffBackwardStep( const b3DiffStepTrace* trace, float reg, b3DiffB
 B3_API void b3DiffStepJacobian( const b3DiffStepTrace* trace, float reg,
 								double* AOut, double* BForceOut, double* BTorqueOut );
 
+/// The motion state of every body in a world, saved so the world can be stepped to try
+/// something (an MPC rollout through b3DiffCaptureStep) and then put back.
+typedef struct b3DiffWorldState b3DiffWorldState;
+
+/// Saves each non-static, enabled body's transform, velocities, the force and torque
+/// waiting for the next step, its sleep timer and whether it is awake. Returns NULL if
+/// the world is locked or memory runs out. Free it with b3DiffWorldState_Destroy.
+B3_API b3DiffWorldState* b3DiffSaveWorldState( b3WorldId worldId );
+
+/// Puts every saved body that still exists back as it was saved. Bodies created since are
+/// left as they are. Contact and joint warm-starting impulses are not part of the state:
+/// the next step starts from those the last step left.
+B3_API void b3DiffRestoreWorldState( const b3DiffWorldState* state );
+
+B3_API void b3DiffWorldState_Destroy( b3DiffWorldState* state );
+
 #ifdef __cplusplus
 }
 #endif
