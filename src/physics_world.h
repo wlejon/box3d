@@ -280,6 +280,10 @@ typedef struct b3World
 	// cleared by b3World_StopRecording. Hooks in mutators check this before writing.
 	struct b3Recording* recording;
 
+	// Geometry blobs retained by b3World_RestoreSnapshot for mesh/heightField/compound shapes.
+	void* snapshotGeoSlots;
+	int snapshotGeoSlotCount;
+
 	// latest inverse sub-step
 	float inv_h;
 

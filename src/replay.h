@@ -261,3 +261,7 @@ void b3RecEnsureHits( b3RecReader* rdr, int n );
 
 // Get a geometry slot with kind validation.
 b3RegistrySlot* b3RecGetSlot( b3RecReader* rdr, uint32_t id, b3GeometryKind kind );
+
+// Load / free geometry registry slots from a serialized registry block.
+bool b3RecLoadSlots( b3RecReader* rdr, const void* data, int size, uint64_t registryOffset, uint64_t registryByteCount );
+void b3RecFreeSlots( b3RegistrySlot* slots, int slotCount );

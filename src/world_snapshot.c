@@ -442,6 +442,9 @@ static void b3DesNames( b3SnapReader* r, b3NameCache* cache )
 		return;
 	}
 
+	b3DestroyNameCache( cache );
+	*cache = b3CreateNameCache();
+
 	b3Array_Reserve( cache->entries, count );
 	for ( int i = 0; i < count; ++i )
 	{
@@ -555,15 +558,12 @@ static void b3SerShapes( b3RecBuffer* buf, b3World* world, b3Recording* rec )
 		b3Shape shape = world->shapes.data[i];
 		bool isLive = ( shape.id == i );
 
-		// Null out pointer fields before writing the raw struct
+		// Null out pointer fields and zero the geometry union so both live and free
+		// shapes emit deterministic, pointer-free bytes (geometry is written below).
 		shape.materials = NULL;
 		shape.userData = NULL;
 		shape.userShape = NULL;
-		// Zero the geometry union so free-slot images have deterministic bytes
-		if ( !isLive )
-		{
-			memset( &shape.capsule, 0, sizeof( shape.capsule ) );
-		}
+		memset( &shape.capsule, 0, sizeof( b3Shape ) - offsetof( b3Shape, capsule ) );
 		b3SnapW_Bytes( buf, &shape, sizeof( b3Shape ) );
 
 		if ( !isLive )
@@ -1156,6 +1156,35 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 	b3SerNames( buf, &world->names );
 
 	return buf->size - startSize;
+}
+
+bool b3ValidateSnapshotHeader( const uint8_t* data, int size )
+{
+	if ( data == NULL || size < (int)sizeof( b3SnapHeader ) )
+	{
+		return false;
+	}
+	b3SnapHeader hdr;
+	memcpy( &hdr, data, sizeof( hdr ) );
+	if ( hdr.magic != B3_SNAP_MAGIC || hdr.version != B3_SNAP_VERSION )
+	{
+		return false;
+	}
+	bool imageDouble = ( hdr.flags & B3_SNAP_FLAG_DOUBLE_PRECISION ) != 0;
+#if defined( BOX3D_DOUBLE_PRECISION )
+	bool buildDouble = true;
+#else
+	bool buildDouble = false;
+#endif
+	if ( imageDouble != buildDouble )
+	{
+		return false;
+	}
+	if ( hdr.layoutHash != b3ComputeLayoutHash() )
+	{
+		return false;
+	}
+	return true;
 }
 
 bool b3DeserializeIntoShell( const uint8_t* data, int size, b3World* world, b3RecReader* rdr )

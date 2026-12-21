@@ -2570,7 +2570,7 @@ static void b3RecLoadTags( b3RecReader* rdr, const uint8_t* rp, const uint8_t* d
 }
 
 // Free slots loaded by b3RecLoadSlots.
-static void b3RecFreeSlots( b3RegistrySlot* slots, int slotCount )
+void b3RecFreeSlots( b3RegistrySlot* slots, int slotCount )
 {
 	if ( slots == NULL )
 	{
@@ -2857,7 +2857,7 @@ static bool b3RecValidateHeightField( const uint8_t* bytes, int byteCount )
 
 // Load the trailing registry block and fill rdr->slots/slotCount, then the optional tag table.
 // Returns true on success. On failure sets rdr->ok = false and returns false.
-static bool b3RecLoadSlots( b3RecReader* rdr, const void* data, int size, uint64_t registryOffset, uint64_t registryByteCount )
+bool b3RecLoadSlots( b3RecReader* rdr, const void* data, int size, uint64_t registryOffset, uint64_t registryByteCount )
 {
 	if ( registryOffset == 0 || registryByteCount == 0 )
 	{

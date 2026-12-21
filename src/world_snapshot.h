@@ -19,3 +19,10 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec );
 // snapshot image [data, size). Geometry references are resolved via the shared
 // registry slots in rdr. Returns false on a corrupt or incompatible image.
 bool b3DeserializeIntoShell( const uint8_t* data, int size, b3World* world, b3RecReader* rdr );
+
+// Validate inner BNS3 snapshot header (magic, version, precision, struct layout hash)
+// without modifying any world.
+bool b3ValidateSnapshotHeader( const uint8_t* data, int size );
+
+// Free geometry registry slots retained on a world by b3World_RestoreSnapshot.
+void b3FreeWorldSnapshotGeo( b3World* world );

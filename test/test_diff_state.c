@@ -7,6 +7,8 @@
 #include "box3d/diff.h"
 #include "box3d/math_functions.h"
 
+#include <string.h>
+
 typedef struct DiffStateScene
 {
 	b3WorldId worldId;
@@ -110,8 +112,134 @@ static int SaveRestoreUndoesTrialSteps( void )
 	return 0;
 }
 
+// Full-world snapshot/restore must produce bit-identical trajectories across two worlds
+// with stacked boxes resting on the ground, warm-starting ON, and staggered rollbacks.
+static b3WorldId MakeStackedScene( b3BodyId bodies[5] )
+{
+	b3WorldDef wd = b3DefaultWorldDef();
+	wd.workerCount = 1;
+	b3WorldId worldId = b3CreateWorld( &wd );
+
+	b3BodyDef groundDef = b3DefaultBodyDef();
+	groundDef.position = (b3Pos){ 0.0f, -0.5f, 0.0f };
+	b3BodyId ground = b3CreateBody( worldId, &groundDef );
+	b3ShapeDef sd = b3DefaultShapeDef();
+	b3BoxHull groundBox = b3MakeBoxHull( 40.0f, 0.5f, 40.0f );
+	b3CreateHullShape( ground, &sd, &groundBox.base );
+
+	b3BoxHull boxHull = b3MakeBoxHull( 0.45f, 0.45f, 0.45f );
+	for ( int i = 0; i < 5; ++i )
+	{
+		b3BodyDef bd = b3DefaultBodyDef();
+		bd.type = b3_dynamicBody;
+		bd.position = (b3Pos){ ( i & 1 ) * 0.03f, 0.45f + i * 0.905f, 0.0f };
+		bodies[i] = b3CreateBody( worldId, &bd );
+		b3CreateHullShape( bodies[i], &sd, &boxHull.base );
+	}
+	return worldId;
+}
+
+static int WorldSnapshotBitExactRollbackTest( void )
+{
+	b3BodyId bodiesA[5], bodiesB[5];
+	b3WorldId worldA = MakeStackedScene( bodiesA );
+	b3WorldId worldB = MakeStackedScene( bodiesB );
+
+	// Settle the 5-box stack on the ground for 40 frames.
+	for ( int f = 0; f < 40; ++f )
+	{
+		b3World_Step( worldA, 1.0f / 60.0f, 4 );
+		b3World_Step( worldB, 1.0f / 60.0f, 4 );
+	}
+
+	b3WorldSnapshot snapA40 = b3World_TakeSnapshot( worldA );
+	b3WorldSnapshot snapB40 = b3World_TakeSnapshot( worldB );
+	ENSURE( snapA40.data != NULL && snapA40.size > 0 );
+	ENSURE( snapA40.size == snapB40.size );
+	ENSURE( memcmp( snapA40.data, snapB40.data, (size_t)snapA40.size ) == 0 );
+
+	// Corrupt snapshot must be rejected atomically without mutating the world.
+	snapB40.data[snapB40.size - 1] ^= 0xFFu;
+	ENSURE( b3World_RestoreSnapshot( worldB, snapB40.data, snapB40.size ) == false );
+	b3FreeSnapshot( snapB40 );
+
+	// Diverge worldA for 30 frames with wrong impulses, then roll back to frame 40!
+	for ( int f = 0; f < 30; ++f )
+	{
+		if ( f == 5 )
+		{
+			b3Body_ApplyLinearImpulseToCenter( bodiesA[2], (b3Vec3){ 250.0f, 0.0f, 80.0f }, true );
+		}
+		b3World_Step( worldA, 1.0f / 60.0f, 4 );
+	}
+	ENSURE( b3World_RestoreSnapshot( worldA, snapA40.data, snapA40.size ) == true );
+
+	// Now step both worlds 120 more frames with identical inputs, rolling worldB back at frame 80.
+	b3WorldSnapshot snapB80 = { NULL, 0 };
+	for ( int f = 41; f <= 160; ++f )
+	{
+		if ( f == 55 )
+		{
+			b3Body_ApplyLinearImpulseToCenter( bodiesA[0], (b3Vec3){ 120.0f, 0.0f, 0.0f }, true );
+			b3Body_ApplyLinearImpulseToCenter( bodiesB[0], (b3Vec3){ 120.0f, 0.0f, 0.0f }, true );
+		}
+		if ( f == 100 )
+		{
+			b3Body_ApplyLinearImpulseToCenter( bodiesA[3], (b3Vec3){ -90.0f, 0.0f, 40.0f }, true );
+			b3Body_ApplyLinearImpulseToCenter( bodiesB[3], (b3Vec3){ -90.0f, 0.0f, 40.0f }, true );
+		}
+		b3World_Step( worldA, 1.0f / 60.0f, 4 );
+		b3World_Step( worldB, 1.0f / 60.0f, 4 );
+
+		if ( f == 80 )
+		{
+			snapB80 = b3World_TakeSnapshot( worldB );
+		}
+		if ( f == 110 )
+		{
+			// Roll worldB back 30 frames and replay 81..110!
+			ENSURE( b3World_RestoreSnapshot( worldB, snapB80.data, snapB80.size ) == true );
+			for ( int rf = 81; rf <= 110; ++rf )
+			{
+				if ( rf == 100 )
+				{
+					b3Body_ApplyLinearImpulseToCenter( bodiesB[3], (b3Vec3){ -90.0f, 0.0f, 40.0f }, true );
+				}
+				b3World_Step( worldB, 1.0f / 60.0f, 4 );
+			}
+		}
+	}
+
+	// Exact bit-for-bit body poses, velocities, AND serialized world snapshots!
+	for ( int i = 0; i < 5; ++i )
+	{
+		b3WorldTransform ta = b3Body_GetTransform( bodiesA[i] );
+		b3WorldTransform tb = b3Body_GetTransform( bodiesB[i] );
+		b3Vec3 va = b3Body_GetLinearVelocity( bodiesA[i] );
+		b3Vec3 vb = b3Body_GetLinearVelocity( bodiesB[i] );
+		b3Vec3 wa = b3Body_GetAngularVelocity( bodiesA[i] );
+		b3Vec3 wb = b3Body_GetAngularVelocity( bodiesB[i] );
+		ENSURE( memcmp( &ta, &tb, sizeof( ta ) ) == 0 );
+		ENSURE( memcmp( &va, &vb, sizeof( va ) ) == 0 );
+		ENSURE( memcmp( &wa, &wb, sizeof( wa ) ) == 0 );
+	}
+	b3WorldSnapshot finalA = b3World_TakeSnapshot( worldA );
+	b3WorldSnapshot finalB = b3World_TakeSnapshot( worldB );
+	ENSURE( finalA.size == finalB.size );
+	ENSURE( memcmp( finalA.data, finalB.data, (size_t)finalA.size ) == 0 );
+
+	b3FreeSnapshot( snapA40 );
+	b3FreeSnapshot( snapB80 );
+	b3FreeSnapshot( finalA );
+	b3FreeSnapshot( finalB );
+	b3DestroyWorld( worldA );
+	b3DestroyWorld( worldB );
+	return 0;
+}
+
 int DiffStateTest( void )
 {
 	RUN_SUBTEST( SaveRestoreUndoesTrialSteps );
+	RUN_SUBTEST( WorldSnapshotBitExactRollbackTest );
 	return 0;
 }

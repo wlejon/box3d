@@ -476,6 +476,27 @@ B3_API b3BodyId b3RecPlayer_GetBodyId( const b3RecPlayer* player, int index );
 B3_API void b3RecPlayer_SetDebugShapeCallbacks( b3RecPlayer* player, b3CreateDebugShapeCallback* createDebugShape,
 												b3DestroyDebugShapeCallback* destroyDebugShape, void* context );
 
+/// A self-contained binary snapshot of a live world's complete simulation state.
+/// Free the owned buffer with b3FreeSnapshot.
+typedef struct b3WorldSnapshot
+{
+	uint8_t* data;
+	int size;
+} b3WorldSnapshot;
+
+/// Capture a self-contained binary snapshot of the entire live world simulation state
+/// (bodies, shapes, contacts, manifolds, warm-start impulses, joints, islands, broad-phase
+/// trees and pair sets, constraint graph, sleep state, and shape geometry).
+B3_API b3WorldSnapshot b3World_TakeSnapshot( b3WorldId worldId );
+
+/// Release a snapshot buffer returned by b3World_TakeSnapshot.
+B3_API void b3FreeSnapshot( b3WorldSnapshot snapshot );
+
+/// Restore a snapshot captured by b3World_TakeSnapshot into an existing live world in place.
+/// Preserves the world id, callbacks, and worker configuration while restoring all simulation
+/// state bit-for-bit. Returns false on corrupt or incompatible data without modifying the world.
+B3_API bool b3World_RestoreSnapshot( b3WorldId worldId, const uint8_t* data, int size );
+
 /// Draw the spatial queries recorded during the most recently replayed frame, layered on top of the
 /// world. Call after b3World_Draw. NULL draw function pointers are skipped.
 /// @param player a valid player handle
