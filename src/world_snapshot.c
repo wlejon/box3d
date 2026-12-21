@@ -412,6 +412,59 @@ static void b3ZeroFilterPadding( b3Filter* f )
 	}
 }
 
+static void b3SerJointSims( b3RecBuffer* buf, const b3JointSim* data, int count )
+{
+	b3SnapW_I32( buf, count );
+	const size_t unionOff = offsetof( b3JointSim, distanceJoint );
+	const size_t unionSize = sizeof( b3JointSim ) - unionOff;
+	for ( int i = 0; i < count; ++i )
+	{
+		b3JointSim js = data[i];
+		if ( unionOff > offsetof( b3JointSim, fixedRotation ) + sizeof( js.fixedRotation ) )
+		{
+			memset( (uint8_t*)&js.fixedRotation + sizeof( js.fixedRotation ), 0,
+					unionOff - offsetof( b3JointSim, fixedRotation ) - sizeof( js.fixedRotation ) );
+		}
+		size_t activeSz = unionSize;
+		switch ( js.type )
+		{
+			case b3_distanceJoint: activeSz = sizeof( js.distanceJoint ); break;
+			case b3_motorJoint: activeSz = sizeof( js.motorJoint ); break;
+			case b3_moverJoint: activeSz = sizeof( js.moverJoint ); break;
+			case b3_motionLockJoint: activeSz = sizeof( js.motionLockJoint ); break;
+			case b3_parallelJoint: activeSz = sizeof( js.parallelJoint ); break;
+			case b3_pogoJoint: activeSz = sizeof( js.pogoJoint ); break;
+			case b3_revoluteJoint: activeSz = sizeof( js.revoluteJoint ); break;
+			case b3_sphericalJoint: activeSz = sizeof( js.sphericalJoint ); break;
+			case b3_prismaticJoint: activeSz = sizeof( js.prismaticJoint ); break;
+			case b3_tireJoint: activeSz = sizeof( js.tireJoint ); break;
+			case b3_weldJoint: activeSz = sizeof( js.weldJoint ); break;
+			case b3_wheelJoint: activeSz = sizeof( js.wheelJoint ); break;
+			default: activeSz = 0; break;
+		}
+		if ( activeSz < unionSize )
+		{
+			memset( (uint8_t*)&js + unionOff + activeSz, 0, unionSize - activeSz );
+		}
+		b3SnapW_Bytes( buf, &js, (int)sizeof( b3JointSim ) );
+	}
+}
+
+static void b3SerContactSpecs( b3RecBuffer* buf, const b3ContactSpec* data, int count )
+{
+	b3SnapW_I32( buf, count );
+	for ( int i = 0; i < count; ++i )
+	{
+		b3ContactSpec sp = data[i];
+		if ( sizeof( b3ContactSpec ) > offsetof( b3ContactSpec, manifoldCount ) + sizeof( sp.manifoldCount ) )
+		{
+			memset( (uint8_t*)&sp.manifoldCount + sizeof( sp.manifoldCount ), 0,
+					sizeof( b3ContactSpec ) - offsetof( b3ContactSpec, manifoldCount ) - sizeof( sp.manifoldCount ) );
+		}
+		b3SnapW_Bytes( buf, &sp, (int)sizeof( b3ContactSpec ) );
+	}
+}
+
 // Solver set: setIndex + 4 arrays (note: contactIndices is int array, not contactSims)
 static void b3SerSolverSet( b3RecBuffer* buf, const b3SolverSet* set )
 {
@@ -433,7 +486,7 @@ static void b3SerSolverSet( b3RecBuffer* buf, const b3SolverSet* set )
 		b3SnapW_Bytes( buf, &sim, (int)sizeof( b3BodySim ) );
 	}
 	b3SerPodArray( buf, set->bodyStates );
-	b3SerPodArray( buf, set->jointSims );
+	b3SerJointSims( buf, set->jointSims.data, set->jointSims.count );
 	b3SerPodArray( buf, set->contactIndices );
 	b3SerPodArray( buf, set->islandSims );
 }
@@ -502,9 +555,9 @@ static void b3SerGraphColor( b3RecBuffer* buf, const b3GraphColor* color, bool i
 	{
 		b3SerBitSet( buf, &color->bodySet );
 	}
-	b3SerPodArray( buf, color->jointSims );
+	b3SerJointSims( buf, color->jointSims.data, color->jointSims.count );
 	b3SerPodArray( buf, color->convexContacts );
-	b3SerPodArray( buf, color->contacts );
+	b3SerContactSpecs( buf, color->contacts.data, color->contacts.count );
 	// wideConstraints / manifoldConstraints / contactConstraints are transient, not serialized
 }
 
