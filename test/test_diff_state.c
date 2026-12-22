@@ -1,13 +1,28 @@
 // SPDX-FileCopyrightText: 2026 Erin Catto
 // SPDX-License-Identifier: MIT
 
+#include "constraint_graph.h"
+#include "contact.h"
+#include "joint.h"
+#include "physics_world.h"
+#include "sensor.h"
+#include "solver_set.h"
+#include "table.h"
 #include "test_macros.h"
 
 #include "box3d/box3d.h"
 #include "box3d/diff.h"
 #include "box3d/math_functions.h"
 
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#if defined( _MSC_VER )
+#include <malloc.h>
+#endif
 
 typedef struct DiffStateScene
 {
@@ -348,8 +363,312 @@ static int DiffSoftConstraintBiasRolloutTest( void )
 	return 0;
 }
 
+// Fresh memory in the test below is filled with this, so a byte nothing ever wrote differs
+// between two runs of one scene.
+static unsigned char s_freshByte;
+
+static void* FilledAlloc( size_t size, int32_t alignment )
+{
+#if defined( _MSC_VER )
+	void* mem = _aligned_malloc( size, (size_t)alignment );
+#else
+	void* mem = aligned_alloc( (size_t)alignment, size );
+#endif
+	if ( mem != NULL )
+	{
+		memset( mem, s_freshByte, size );
+	}
+	return mem;
+}
+
+static void FilledFree( void* mem, size_t size )
+{
+	(void)size;
+#if defined( _MSC_VER )
+	_aligned_free( mem );
+#else
+	free( mem );
+#endif
+}
+
+// The same for the stack the next calls run on.
+static int DirtyStack( void )
+{
+	volatile unsigned char bytes[64 * 1024];
+	for ( int i = 0; i < (int)sizeof( bytes ); ++i )
+	{
+		bytes[i] = s_freshByte;
+	}
+	return bytes[s_freshByte];
+}
+
+#define FRESH_SNAPSHOTS 6
+
+// How many of each padded struct PoisonPadding has written to, so the test knows the scene
+// reached them all.
+typedef struct PoisonCounts
+{
+	int convexCaches, triangleCaches, points, visitors, joints, setItems;
+} PoisonCounts;
+
+#define POISON_TAIL( ptr, T, lastField )                                                                                         \
+	memset( (uint8_t*)( ptr ) + offsetof( T, lastField ) + sizeof( ( ptr )->lastField ), s_freshByte,                            \
+			sizeof( T ) - offsetof( T, lastField ) - sizeof( ( ptr )->lastField ) )
+
+static void PoisonJointPadding( b3JointSim* sims, int count, PoisonCounts* counts )
+{
+	for ( int i = 0; i < count; ++i )
+	{
+		b3JointSim* js = sims + i;
+		switch ( js->type )
+		{
+			case b3_distanceJoint:
+				POISON_TAIL( &js->distanceJoint, b3DistanceJoint, enableMotor );
+				break;
+			case b3_revoluteJoint:
+				POISON_TAIL( &js->revoluteJoint, b3RevoluteJoint, enableLimit );
+				break;
+			case b3_prismaticJoint:
+				POISON_TAIL( &js->prismaticJoint, b3PrismaticJoint, enableMotor );
+				break;
+			case b3_wheelJoint:
+				POISON_TAIL( &js->wheelJoint, b3WheelJoint, enableSteeringMotor );
+				break;
+			default:
+				continue;
+		}
+		counts->joints += 1;
+	}
+}
+
+// Junk in the padding of what a snapshot copies. A compiler may clear padding on its own, and
+// another version of it not, so the junk is put there rather than hoped for.
+static void PoisonPadding( b3WorldId worldId, PoisonCounts* counts )
+{
+	b3World* world = b3GetWorldFromId( worldId );
+	for ( int i = 0; i < world->contacts.count; ++i )
+	{
+		b3Contact* c = world->contacts.data + i;
+		if ( c->contactId != i )
+		{
+			continue;
+		}
+		if ( c->flags & b3_simMeshContact )
+		{
+			for ( int k = 0; k < c->meshContact.triangleCache.count; ++k )
+			{
+				POISON_TAIL( &c->meshContact.triangleCache.data[k].cache.simplexCache, b3SimplexCache, indexB );
+				counts->triangleCaches += 1;
+			}
+		}
+		else
+		{
+			POISON_TAIL( &c->convexContact.cache.simplexCache, b3SimplexCache, indexB );
+			counts->convexCaches += 1;
+		}
+		for ( int k = 0; k < c->manifoldCount; ++k )
+		{
+			for ( int p = 0; p < B3_MAX_MANIFOLD_POINTS; ++p )
+			{
+				POISON_TAIL( &c->manifolds[k].points[p], b3ManifoldPoint, meshFlags );
+				counts->points += 1;
+			}
+		}
+	}
+	for ( int i = 0; i < world->sensors.count; ++i )
+	{
+		b3Sensor* s = world->sensors.data + i;
+		for ( int k = 0; k < s->overlaps2.count; ++k )
+		{
+			POISON_TAIL( s->overlaps2.data + k, b3Visitor, generation );
+			counts->visitors += 1;
+		}
+	}
+	for ( int i = 0; i < b3GetSolverSetCount( world ); ++i )
+	{
+		b3SolverSet* set = b3GetSolverSet( world, i );
+		PoisonJointPadding( set->jointSims.data, set->jointSims.count, counts );
+	}
+	for ( int i = 0; i < B3_GRAPH_COLOR_COUNT; ++i )
+	{
+		b3GraphColor* color = world->constraintGraph.colors + i;
+		PoisonJointPadding( color->jointSims.data, color->jointSims.count, counts );
+	}
+	b3HashSet* pairs = &world->broadPhase.pairSet;
+	for ( uint32_t i = 0; i < pairs->capacity; ++i )
+	{
+		POISON_TAIL( pairs->items + i, b3SetItem, hash );
+		counts->setItems += 1;
+	}
+}
+
+// Every shape pairing over a hull floor and a mesh floor, and the joints whose structs have
+// padding, with a body and a joint destroyed and made again part way.
+static void RunFreshMemoryScene( unsigned char freshByte, float recycleDistance, b3WorldSnapshot snaps[FRESH_SNAPSHOTS],
+								 PoisonCounts* counts )
+{
+	s_freshByte = freshByte;
+	int sink = DirtyStack();
+
+	b3WorldDef wd = b3DefaultWorldDef();
+	wd.workerCount = 1;
+	b3WorldId world = b3CreateWorld( &wd );
+	b3World_SetContactRecycleDistance( world, recycleDistance );
+
+	b3ShapeDef sd = b3DefaultShapeDef();
+	b3BodyDef groundDef = b3DefaultBodyDef();
+	groundDef.position = (b3Pos){ -10.0f, -0.5f, 0.0f };
+	b3BodyId ground = b3CreateBody( world, &groundDef );
+	b3BoxHull floorBox = b3MakeBoxHull( 9.0f, 0.5f, 9.0f );
+	b3CreateHullShape( ground, &sd, &floorBox.base );
+
+	b3MeshData* mesh = b3CreateGridMesh( 12, 12, 1.0f, 1, true );
+	b3BodyDef meshDef = b3DefaultBodyDef();
+	meshDef.position = (b3Pos){ 10.0f, 0.0f, 0.0f };
+	b3BodyId meshBody = b3CreateBody( world, &meshDef );
+	b3CreateMeshShape( meshBody, &sd, mesh, (b3Vec3){ 1.0f, 1.0f, 1.0f } );
+
+	b3ShapeDef sensorDef = b3DefaultShapeDef();
+	sensorDef.isSensor = true;
+	sensorDef.enableSensorEvents = true;
+	b3BoxHull sensorBox = b3MakeBoxHull( 8.0f, 2.0f, 8.0f );
+	b3CreateHullShape( ground, &sensorDef, &sensorBox.base );
+	sd.enableSensorEvents = true;
+
+	b3BoxHull box = b3MakeBoxHull( 0.4f, 0.3f, 0.35f );
+	b3Sphere sphere = { { 0.0f, 0.0f, 0.0f }, 0.35f };
+	b3Capsule capsule = { { -0.3f, 0.0f, 0.0f }, { 0.3f, 0.0f, 0.0f }, 0.25f };
+	b3BodyId bodies[18];
+	for ( int i = 0; i < 18; ++i )
+	{
+		b3BodyDef bd = b3DefaultBodyDef();
+		bd.type = b3_dynamicBody;
+		bd.position = (b3Pos){ ( i < 9 ? -10.0f : 10.0f ) + 0.13f * (float)( i % 3 ), 0.6f + 0.62f * (float)( i % 9 ), 0.07f * (float)( i % 2 ) };
+		bodies[i] = b3CreateBody( world, &bd );
+		switch ( i % 3 )
+		{
+			case 0:
+				b3CreateHullShape( bodies[i], &sd, &box.base );
+				break;
+			case 1:
+				b3CreateSphereShape( bodies[i], &sd, &sphere );
+				break;
+			default:
+				b3CreateCapsuleShape( bodies[i], &sd, &capsule );
+				break;
+		}
+	}
+
+	b3DistanceJointDef dj = b3DefaultDistanceJointDef();
+	dj.base.bodyIdA = bodies[0];
+	dj.base.bodyIdB = bodies[4];
+	dj.length = 2.0f;
+	b3JointId distance = b3CreateDistanceJoint( world, &dj );
+	b3RevoluteJointDef rj = b3DefaultRevoluteJointDef();
+	rj.base.bodyIdA = bodies[1];
+	rj.base.bodyIdB = bodies[2];
+	b3CreateRevoluteJoint( world, &rj );
+	b3PrismaticJointDef pj = b3DefaultPrismaticJointDef();
+	pj.base.bodyIdA = bodies[9];
+	pj.base.bodyIdB = bodies[10];
+	b3CreatePrismaticJoint( world, &pj );
+	b3WheelJointDef wj = b3DefaultWheelJointDef();
+	wj.base.bodyIdA = bodies[12];
+	wj.base.bodyIdB = bodies[13];
+	b3CreateWheelJoint( world, &wj );
+	b3SphericalJointDef sj = b3DefaultSphericalJointDef();
+	sj.base.bodyIdA = bodies[15];
+	sj.base.bodyIdB = bodies[16];
+	b3CreateSphericalJoint( world, &sj );
+
+	for ( int f = 0; f < 20 * FRESH_SNAPSHOTS; ++f )
+	{
+		if ( f == 50 )
+		{
+			b3DestroyJoint( distance, true );
+			b3DestroyBody( bodies[8] );
+			b3BodyDef bd = b3DefaultBodyDef();
+			bd.type = b3_dynamicBody;
+			bd.position = (b3Pos){ -9.0f, 3.0f, 0.5f };
+			bodies[8] = b3CreateBody( world, &bd );
+			b3CreateCapsuleShape( bodies[8], &sd, &capsule );
+			dj.base.bodyIdB = bodies[8];
+			distance = b3CreateDistanceJoint( world, &dj );
+		}
+		sink += DirtyStack();
+		b3World_Step( world, 1.0f / 60.0f, 4 );
+		if ( f % 20 == 19 )
+		{
+			PoisonPadding( world, counts );
+			sink += DirtyStack();
+			snaps[f / 20] = b3World_TakeSnapshot( world );
+		}
+	}
+	(void)sink;
+
+	b3DestroyWorld( world );
+	b3DestroyMesh( mesh );
+}
+
+// A snapshot is hashed and compared between peers, so it must hold only state: no struct
+// padding or unused union bytes left from whatever the memory held before.
+static int SnapshotHoldsNoStaleBytesTest( void )
+{
+	b3SetAllocator( FilledAlloc, FilledFree );
+	// Caches kept from step to step, then rebuilt each step as rollback has them.
+	const float recycleDistances[2] = { 0.05f, 0.0f };
+	int stale = 0;
+	for ( int mode = 0; mode < 2; ++mode )
+	{
+		b3WorldSnapshot a[FRESH_SNAPSHOTS], b[FRESH_SNAPSHOTS];
+		PoisonCounts counts = { 0 };
+		RunFreshMemoryScene( 0x11, recycleDistances[mode], a, &counts );
+		RunFreshMemoryScene( 0xEE, recycleDistances[mode], b, &counts );
+		if ( counts.convexCaches == 0 || counts.triangleCaches == 0 || counts.points == 0 || counts.visitors == 0 ||
+			 counts.joints == 0 || counts.setItems == 0 )
+		{
+			printf( "  mode %d: the scene missed a padded struct (%d %d %d %d %d %d)\n", mode, counts.convexCaches,
+					counts.triangleCaches, counts.points, counts.visitors, counts.joints, counts.setItems );
+			stale += 1;
+		}
+		for ( int i = 0; i < FRESH_SNAPSHOTS; ++i )
+		{
+			if ( a[i].size != b[i].size )
+			{
+				printf( "  mode %d snapshot %d: %d and %d bytes\n", mode, i, a[i].size, b[i].size );
+				stale += 1;
+			}
+			else
+			{
+				// Past the header, whose payload hash differs whenever anything does.
+				int count = 0, first = -1;
+				for ( int k = 24; k < a[i].size; ++k )
+				{
+					if ( a[i].data[k] != b[i].data[k] )
+					{
+						first = first < 0 ? k : first;
+						count += 1;
+					}
+				}
+				if ( count > 0 )
+				{
+					printf( "  mode %d snapshot %d: %d bytes differ, first at %d (%02x, %02x)\n", mode, i, count, first,
+							a[i].data[first], b[i].data[first] );
+					stale += 1;
+				}
+			}
+			b3FreeSnapshot( a[i] );
+			b3FreeSnapshot( b[i] );
+		}
+	}
+	b3SetAllocator( NULL, NULL );
+	ENSURE( stale == 0 );
+	return 0;
+}
+
 int DiffStateTest( void )
 {
+	RUN_SUBTEST( SnapshotHoldsNoStaleBytesTest );
 	RUN_SUBTEST( SaveRestoreUndoesTrialSteps );
 	RUN_SUBTEST( WorldSnapshotBitExactRollbackTest );
 	RUN_SUBTEST( DiffSoftConstraintBiasRolloutTest );

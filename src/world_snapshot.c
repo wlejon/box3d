@@ -262,9 +262,14 @@ static void b3SerHashSet( b3RecBuffer* buf, const b3HashSet* hs )
 {
 	b3SnapW_U32( buf, hs->capacity );
 	b3SnapW_U32( buf, hs->count );
-	if ( hs->capacity > 0 )
+	for ( uint32_t i = 0; i < hs->capacity; ++i )
 	{
-		b3SnapW_Bytes( buf, hs->items, (int)( hs->capacity * sizeof( b3SetItem ) ) );
+		// Field by field with the padding as zero.
+		const uint32_t padding = 0;
+		_Static_assert( sizeof( b3SetItem ) == sizeof( uint64_t ) + 2 * sizeof( uint32_t ), "b3SetItem layout" );
+		b3SnapW_Bytes( buf, &hs->items[i].key, sizeof( uint64_t ) );
+		b3SnapW_U32( buf, hs->items[i].hash );
+		b3SnapW_U32( buf, padding );
 	}
 }
 
@@ -394,6 +399,45 @@ static void b3DesTree( b3SnapReader* r, b3DynamicTree* tree )
 	b3SnapR_Bytes( r, tree->proxies, proxyCapacity * (int)sizeof( b3TreeProxy ) );
 }
 
+// Zero what follows the last field of a struct about to be written. Snapshots are hashed and
+// compared between peers, and `x = (T){ 0 }` leaves padding to the compiler: whether it is
+// cleared differs between versions of one compiler. -Wpadded lists the structs that need this;
+// SnapshotHoldsNoStaleBytesTest writes junk to the same bytes of a live world.
+#define B3_ZERO_TAIL( ptr, T, lastField )                                                                                        \
+	memset( (uint8_t*)( ptr ) + offsetof( T, lastField ) + sizeof( ( ptr )->lastField ), 0,                                      \
+			sizeof( T ) - offsetof( T, lastField ) - sizeof( ( ptr )->lastField ) )
+
+// The simplex cache is the larger half of the union, and its tail is past the SAT cache.
+_Static_assert( sizeof( b3SATCache ) <= offsetof( b3SimplexCache, indexB ), "cache padding overlaps the SAT cache" );
+static void b3ZeroContactCachePadding( b3ContactCache* cache )
+{
+	B3_ZERO_TAIL( &cache->simplexCache, b3SimplexCache, indexB );
+}
+
+static void b3SerManifolds( b3RecBuffer* buf, const b3Manifold* manifolds, int count )
+{
+	for ( int i = 0; i < count; ++i )
+	{
+		b3Manifold m = manifolds[i];
+		for ( int k = 0; k < B3_MAX_MANIFOLD_POINTS; ++k )
+		{
+			B3_ZERO_TAIL( &m.points[k], b3ManifoldPoint, meshFlags );
+		}
+		b3SnapW_Bytes( buf, &m, (int)sizeof( b3Manifold ) );
+	}
+}
+
+static void b3SerVisitors( b3RecBuffer* buf, const b3Visitor* visitors, int count )
+{
+	b3SnapW_I32( buf, count );
+	for ( int i = 0; i < count; ++i )
+	{
+		b3Visitor v = visitors[i];
+		B3_ZERO_TAIL( &v, b3Visitor, generation );
+		b3SnapW_Bytes( buf, &v, (int)sizeof( b3Visitor ) );
+	}
+}
+
 static void b3ZeroSurfaceMaterialPadding( b3SurfaceMaterial* m )
 {
 	if ( sizeof( b3SurfaceMaterial ) > offsetof( b3SurfaceMaterial, customColor ) + sizeof( m->customColor ) )
@@ -445,6 +489,16 @@ static void b3SerJointSims( b3RecBuffer* buf, const b3JointSim* data, int count 
 		if ( activeSz < unionSize )
 		{
 			memset( (uint8_t*)&js + unionOff + activeSz, 0, unionSize - activeSz );
+		}
+		switch ( js.type )
+		{
+			case b3_distanceJoint: B3_ZERO_TAIL( &js.distanceJoint, b3DistanceJoint, enableMotor ); break;
+			case b3_motionLockJoint: B3_ZERO_TAIL( &js.motionLockJoint, b3MotionLockJoint, diagonal ); break;
+			case b3_revoluteJoint: B3_ZERO_TAIL( &js.revoluteJoint, b3RevoluteJoint, enableLimit ); break;
+			case b3_prismaticJoint: B3_ZERO_TAIL( &js.prismaticJoint, b3PrismaticJoint, enableMotor ); break;
+			case b3_tireJoint: B3_ZERO_TAIL( &js.tireJoint, b3TireJoint, saturated ); break;
+			case b3_wheelJoint: B3_ZERO_TAIL( &js.wheelJoint, b3WheelJoint, enableSteeringMotor ); break;
+			default: break;
 		}
 		b3SnapW_Bytes( buf, &js, (int)sizeof( b3JointSim ) );
 	}
@@ -977,6 +1031,7 @@ static void b3SerContacts( b3RecBuffer* buf, b3World* world )
 		{
 			memset( (uint8_t*)&copy.convexContact + sizeof( copy.convexContact ), 0,
 					sizeof( copy.meshContact ) - sizeof( copy.convexContact ) );
+			b3ZeroContactCachePadding( &copy.convexContact.cache );
 		}
 		if ( sizeof( b3Contact ) > offsetof( b3Contact, generation ) + sizeof( copy.generation ) )
 		{
@@ -997,17 +1052,18 @@ static void b3SerContacts( b3RecBuffer* buf, b3World* world )
 		b3SnapW_I32( buf, c->manifoldCount );
 		if ( c->manifoldCount > 0 && c->manifolds != NULL )
 		{
-			b3SnapW_Bytes( buf, c->manifolds, c->manifoldCount * (int)sizeof( b3Manifold ) );
+			b3SerManifolds( buf, c->manifolds, c->manifoldCount );
 		}
 
 		// Mesh triangleCache
 		if ( c->flags & b3_simMeshContact )
 		{
 			b3SnapW_I32( buf, c->meshContact.triangleCache.count );
-			if ( c->meshContact.triangleCache.count > 0 )
+			for ( int k = 0; k < c->meshContact.triangleCache.count; ++k )
 			{
-				b3SnapW_Bytes( buf, c->meshContact.triangleCache.data,
-							   c->meshContact.triangleCache.count * (int)sizeof( b3TriangleCache ) );
+				b3TriangleCache tc = c->meshContact.triangleCache.data[k];
+				b3ZeroContactCachePadding( &tc.cache );
+				b3SnapW_Bytes( buf, &tc, (int)sizeof( b3TriangleCache ) );
 			}
 		}
 	}
@@ -1244,9 +1300,9 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 		{
 			b3Sensor* s = world->sensors.data + i;
 			b3SnapW_I32( buf, s->shapeId );
-			b3SerPodArray( buf, s->hits );
-			b3SerPodArray( buf, s->overlaps1 );
-			b3SerPodArray( buf, s->overlaps2 );
+			b3SerVisitors( buf, s->hits.data, s->hits.count );
+			b3SerVisitors( buf, s->overlaps1.data, s->overlaps1.count );
+			b3SerVisitors( buf, s->overlaps2.data, s->overlaps2.count );
 		}
 	}
 

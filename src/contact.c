@@ -14,6 +14,8 @@
 
 #include "box3d/box3d.h"
 
+#include <string.h>
+
 // Contacts and determinism
 // A deterministic simulation requires contacts to exist in the same order in b3Island no matter the thread count.
 // The order must reproduce from run to run. This is necessary because the Gauss-Seidel constraint solver is order dependent.
@@ -560,8 +562,8 @@ static bool b3ComputeConvexManifold( b3World* world, int workerIndex, b3Contact*
 	if ( world->contactRecycleDistance == 0.0f )
 	{
 		// Stateless contact evaluation for deterministic rollback when contact caching is disabled.
-		cache->satCache = (b3SATCache){ 0 };
-		cache->simplexCache = (b3SimplexCache){ 0 };
+		// The whole union: `= { 0 }` may leave its padding, which a snapshot would carry.
+		memset( cache, 0, sizeof( *cache ) );
 	}
 
 	int pointCapacity = B3_MAX_MANIFOLD_POINTS;

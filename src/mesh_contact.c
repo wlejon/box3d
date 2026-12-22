@@ -122,7 +122,8 @@ static void b3RefreshCache( b3Contact* contact, const b3Shape* shapeA, b3WorldTr
 	int index2 = 0;
 	for ( int index1 = 0; index1 < triangleCount; ++index1 )
 	{
-		contactCache[index1] = (b3ContactCache){ 0 };
+		// All of the union: `= { 0 }` need only clear its first member.
+		memset( contactCache + index1, 0, sizeof( b3ContactCache ) );
 
 		while ( index2 < contact->meshContact.triangleCache.count &&
 				contact->meshContact.triangleCache.data[index2].triangleIndex < triangleIndices[index1] )
