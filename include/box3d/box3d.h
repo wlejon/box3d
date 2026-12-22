@@ -497,6 +497,16 @@ B3_API void b3FreeSnapshot( b3WorldSnapshot snapshot );
 /// state bit-for-bit. Returns false on corrupt or incompatible data without modifying the world.
 B3_API bool b3World_RestoreSnapshot( b3WorldId worldId, const uint8_t* data, int size );
 
+/// One named record of a snapshot, such as "body 3 sim.center" or "contact 14 manifold 0 point 2.normalImpulse".
+/// The numbers are Box3D's own indices (b3BodyId.index1 - 1 for a body). The name is valid during the call.
+typedef void b3SnapshotRecordFcn( const char* name, int offset, int size, void* context );
+
+/// List the records of a snapshot in order: together they cover all of its bytes. This is for finding what
+/// differs between two snapshots, matching their records by name, since one more contact shifts all that follows.
+/// It is slow: the snapshot is restored into a world made for the purpose. Returns false, having listed nothing,
+/// if the snapshot cannot be restored.
+B3_API bool b3VisitSnapshotRecords( const uint8_t* data, int size, b3SnapshotRecordFcn* fcn, void* context );
+
 /// Draw the spatial queries recorded during the most recently replayed frame, layered on top of the
 /// world. Call after b3World_Draw. NULL draw function pointers are skipped.
 /// @param player a valid player handle

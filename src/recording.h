@@ -81,6 +81,9 @@ typedef struct b3RecBuffer
 	int capacity;
 	int size;
 	bool countOnly;
+
+	// Set only while a snapshot's records are being listed (b3VisitSnapshotRecords)
+	struct b3SnapTrace* trace;
 } b3RecBuffer;
 
 // Geometry kinds for the trailing registry section

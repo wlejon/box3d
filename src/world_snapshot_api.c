@@ -186,3 +186,58 @@ bool b3World_RestoreSnapshot( b3WorldId worldId, const uint8_t* data, int size )
 
 	return true;
 }
+
+bool b3VisitSnapshotRecords( const uint8_t* data, int size, b3SnapshotRecordFcn* fcn, void* context )
+{
+	if ( data == NULL || fcn == NULL )
+	{
+		return false;
+	}
+
+	b3WorldDef def = b3DefaultWorldDef();
+	b3WorldId worldId = b3CreateWorld( &def );
+	if ( b3World_RestoreSnapshot( worldId, data, size ) == false )
+	{
+		if ( b3World_IsValid( worldId ) )
+		{
+			b3DestroyWorld( worldId );
+		}
+		return false;
+	}
+
+	b3StandaloneSnapHeader hdr;
+	memcpy( &hdr, data, sizeof( hdr ) );
+	const int imageOffset = (int)sizeof( hdr );
+	const int imageSize = (int)hdr.snapSize;
+
+	// Written once in silence: only an image that comes out the same tells where the records of this one are.
+	b3World* world = b3GetWorldFromId( worldId );
+	b3Recording* rec = b3CreateRecording( 0 );
+	b3RecBuffer buf = { 0 };
+	bool same = rec != NULL && b3SerializeWorld( world, &buf, rec ) == imageSize &&
+				memcmp( buf.data, data + imageOffset, (size_t)imageSize ) == 0;
+	if ( same )
+	{
+		fcn( "snapshot header", 0, imageOffset, context );
+		b3SnapTrace trace = { 0 };
+		trace.fcn = fcn;
+		trace.context = context;
+		trace.baseOffset = imageOffset;
+		buf.size = 0;
+		buf.trace = &trace;
+		b3SerializeWorld( world, &buf, rec );
+		b3SnapTraceClose( &trace, buf.size );
+		if ( hdr.regSize > 0 )
+		{
+			fcn( "shape geometry", imageOffset + imageSize, (int)hdr.regSize, context );
+		}
+	}
+
+	b3RecBufFree( &buf );
+	if ( rec != NULL )
+	{
+		b3DestroyRecording( rec );
+	}
+	b3DestroyWorld( worldId );
+	return same;
+}

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Erin Catto
 // SPDX-License-Identifier: MIT
 
+#include "body.h"
 #include "constraint_graph.h"
 #include "contact.h"
 #include "joint.h"
@@ -666,8 +667,104 @@ static int SnapshotHoldsNoStaleBytesTest( void )
 	return 0;
 }
 
+typedef struct RecordAt
+{
+	int target; // the byte looked for
+	int next;	// where the next record must start
+	int count;
+	char name[128];
+} RecordAt;
+
+static void FindRecord( const char* name, int offset, int size, void* context )
+{
+	RecordAt* at = context;
+	if ( offset != at->next || size <= 0 )
+	{
+		at->next = -1;
+		return;
+	}
+	at->next = offset + size;
+	at->count += 1;
+	if ( offset <= at->target && at->target < offset + size )
+	{
+		snprintf( at->name, sizeof( at->name ), "%s", name );
+	}
+}
+
+// The records of a snapshot cover it from end to end, and the byte that differs is in the one
+// named after what was changed.
+static int SnapshotRecordsNameWhatDiffersTest( void )
+{
+	b3BodyId bodies[5];
+	b3WorldId world = MakeStackedScene( bodies );
+	for ( int f = 0; f < 20; ++f ) // not long enough to fall asleep
+	{
+		b3World_Step( world, 1.0f / 60.0f, 4 );
+	}
+	b3WorldSnapshot before = b3World_TakeSnapshot( world );
+	b3World* w = b3GetWorldFromId( world );
+
+	int contactId = -1;
+	for ( int i = 0; i < w->contacts.count && contactId < 0; ++i )
+	{
+		const b3Contact* c = w->contacts.data + i;
+		contactId = c->contactId == i && c->manifoldCount > 0 && c->manifolds[0].pointCount > 2 ? i : -1;
+	}
+	ENSURE( contactId >= 0 );
+	const int bodyIndex = bodies[2].index1 - 1;
+	b3Body* body = w->bodies.data + bodyIndex;
+	b3SolverSet* awake = b3GetSolverSet( w, body->setIndex );
+	ENSURE( awake->bodyStates.count > body->localIndex );
+
+	float* changed[4] = {
+		&w->contacts.data[contactId].manifolds[0].points[2].normalImpulse,
+		&awake->bodySims.data[body->localIndex].center0.y,
+		&awake->bodyStates.data[body->localIndex].angularVelocity.z,
+		&body->sleepTime,
+	};
+	char expected[4][64];
+	snprintf( expected[0], 64, "contact %d manifold 0 point 2.normalImpulse", contactId );
+	snprintf( expected[1], 64, "body %d sim.center0", bodyIndex );
+	snprintf( expected[2], 64, "body %d state.angularVelocity", bodyIndex );
+	snprintf( expected[3], 64, "body %d.sleepTime", bodyIndex );
+
+	for ( int k = 0; k < 4; ++k )
+	{
+		const float held = *changed[k];
+		*changed[k] = held + 1.0f;
+		b3WorldSnapshot after = b3World_TakeSnapshot( world );
+		*changed[k] = held;
+		ENSURE( after.size == before.size );
+
+		RecordAt at = { 24, 0, 0, "" }; // past the header, which holds a hash of the rest
+		while ( at.target < before.size && before.data[at.target] == after.data[at.target] )
+		{
+			at.target += 1;
+		}
+		ENSURE( b3VisitSnapshotRecords( after.data, after.size, FindRecord, &at ) );
+		if ( strcmp( at.name, expected[k] ) != 0 )
+		{
+			printf( "  byte %d is in '%s', not '%s'\n", at.target, at.name, expected[k] );
+		}
+		ENSURE( strcmp( at.name, expected[k] ) == 0 );
+		ENSURE( at.next == after.size );
+		ENSURE( at.count > 100 );
+
+		after.data[after.size - 1] ^= 0xFFu;
+		at.count = 0;
+		ENSURE( b3VisitSnapshotRecords( after.data, after.size, FindRecord, &at ) == false );
+		ENSURE( at.count == 0 );
+		b3FreeSnapshot( after );
+	}
+
+	b3FreeSnapshot( before );
+	b3DestroyWorld( world );
+	return 0;
+}
+
 int DiffStateTest( void )
 {
+	RUN_SUBTEST( SnapshotRecordsNameWhatDiffersTest );
 	RUN_SUBTEST( SnapshotHoldsNoStaleBytesTest );
 	RUN_SUBTEST( SaveRestoreUndoesTrialSteps );
 	RUN_SUBTEST( WorldSnapshotBitExactRollbackTest );

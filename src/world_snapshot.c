@@ -29,6 +29,8 @@
 #include "box3d/collision.h"
 #include "box3d/types.h"
 
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 
 // Snapshot image magic 'BNS3' and version
@@ -162,6 +164,122 @@ static void b3SnapW_Bytes( b3RecBuffer* buf, const void* src, int n )
 {
 	b3RecBufAppend( buf, src, n );
 }
+
+void b3SnapTraceClose( b3SnapTrace* trace, int end )
+{
+	if ( trace->name[0] != 0 && end > trace->start )
+	{
+		trace->fcn( trace->name, trace->baseOffset + trace->start, end - trace->start, trace->context );
+	}
+}
+
+// Name the record that starts at `offset`, at or after the end of the bytes written so far.
+static void b3SnapNameAt( b3RecBuffer* buf, int offset, const char* format, ... )
+{
+	b3SnapTrace* trace = buf->trace;
+	b3SnapTraceClose( trace, offset );
+	trace->start = offset;
+	va_list args;
+	va_start( args, format );
+	vsnprintf( trace->name, sizeof( trace->name ), format, args );
+	va_end( args );
+}
+
+// Name the record about to be written. Nothing is formatted unless someone is listing records.
+#define b3SnapName( buf, ... )                                                                                                   \
+	do                                                                                                                           \
+	{                                                                                                                            \
+		if ( ( buf )->trace != NULL )                                                                                            \
+		{                                                                                                                        \
+			b3SnapNameAt( buf, ( buf )->size, __VA_ARGS__ );                                                                     \
+		}                                                                                                                        \
+	}                                                                                                                            \
+	while ( 0 )
+
+// Structs whose fields are records of their own, those that peers are seen to differ in. A
+// field's record runs to the next one listed, so padding counts with the field before it.
+typedef struct b3SnapField
+{
+	const char* name;
+	int offset;
+} b3SnapField;
+
+#define B3_FIELD( T, field ) { #field, (int)offsetof( T, field ) }
+
+static const b3SnapField s_bodyFields[] = {
+	B3_FIELD( b3Body, userData ),	   B3_FIELD( b3Body, setIndex ),	   B3_FIELD( b3Body, localIndex ),
+	B3_FIELD( b3Body, headContactKey ), B3_FIELD( b3Body, contactCount ),  B3_FIELD( b3Body, headShapeId ),
+	B3_FIELD( b3Body, shapeCount ),	   B3_FIELD( b3Body, headChainId ),	   B3_FIELD( b3Body, headJointKey ),
+	B3_FIELD( b3Body, jointCount ),	   B3_FIELD( b3Body, islandId ),	   B3_FIELD( b3Body, islandIndex ),
+	B3_FIELD( b3Body, sleepThreshold ), B3_FIELD( b3Body, sleepTime ),	   B3_FIELD( b3Body, sleepVelocity ),
+	B3_FIELD( b3Body, safetyFactor ),  B3_FIELD( b3Body, mass ),		   B3_FIELD( b3Body, bodyMoveIndex ),
+	B3_FIELD( b3Body, id ),			   B3_FIELD( b3Body, flags ),		   B3_FIELD( b3Body, nameId ),
+	B3_FIELD( b3Body, type ),		   B3_FIELD( b3Body, generation ),
+};
+
+static const b3SnapField s_bodySimFields[] = {
+	B3_FIELD( b3BodySim, transform ),		B3_FIELD( b3BodySim, center ),		   B3_FIELD( b3BodySim, flags ),
+	B3_FIELD( b3BodySim, minExtent ),		B3_FIELD( b3BodySim, maxExtent ),	   B3_FIELD( b3BodySim, rotation0 ),
+	B3_FIELD( b3BodySim, center0 ),			B3_FIELD( b3BodySim, localCenter ),	   B3_FIELD( b3BodySim, force ),
+	B3_FIELD( b3BodySim, torque ),			B3_FIELD( b3BodySim, invMass ),		   B3_FIELD( b3BodySim, inertia ),
+	B3_FIELD( b3BodySim, invInertiaLocal ), B3_FIELD( b3BodySim, invInertiaWorld ), B3_FIELD( b3BodySim, linearDamping ),
+	B3_FIELD( b3BodySim, angularDamping ),	B3_FIELD( b3BodySim, gravityScale ),   B3_FIELD( b3BodySim, bodyId ),
+};
+
+static const b3SnapField s_bodyStateFields[] = {
+	B3_FIELD( b3BodyState, linearVelocity ), B3_FIELD( b3BodyState, angularVelocity ), B3_FIELD( b3BodyState, deltaPosition ),
+	B3_FIELD( b3BodyState, flags ),			 B3_FIELD( b3BodyState, deltaRotation ),
+};
+
+static const b3SnapField s_contactFields[] = {
+	B3_FIELD( b3Contact, setIndex ),		 B3_FIELD( b3Contact, colorIndex ),
+	B3_FIELD( b3Contact, localIndex ),		 B3_FIELD( b3Contact, edges ),
+	B3_FIELD( b3Contact, shapeIdA ),		 B3_FIELD( b3Contact, shapeIdB ),
+	B3_FIELD( b3Contact, childIndex ),		 B3_FIELD( b3Contact, islandId ),
+	B3_FIELD( b3Contact, islandIndex ),		 B3_FIELD( b3Contact, contactId ),
+	B3_FIELD( b3Contact, encodedBodySimA ),	 B3_FIELD( b3Contact, encodedBodySimB ),
+	B3_FIELD( b3Contact, flags ),			 B3_FIELD( b3Contact, manifolds ),
+	B3_FIELD( b3Contact, manifoldCount ),	 B3_FIELD( b3Contact, cachedRotationA ),
+	B3_FIELD( b3Contact, cachedRotationB ),	 B3_FIELD( b3Contact, cachedRelativePose ),
+	B3_FIELD( b3Contact, friction ),		 B3_FIELD( b3Contact, convexContact ),
+	B3_FIELD( b3Contact, restitution ),		 B3_FIELD( b3Contact, rollingResistance ),
+	B3_FIELD( b3Contact, tangentVelocity ),	 B3_FIELD( b3Contact, generation ),
+};
+
+static const b3SnapField s_manifoldFields[] = {
+	B3_FIELD( b3Manifold, normal ),			 B3_FIELD( b3Manifold, twistImpulse ), B3_FIELD( b3Manifold, frictionImpulse ),
+	B3_FIELD( b3Manifold, rollingImpulse ), B3_FIELD( b3Manifold, pointCount ),
+};
+
+static const b3SnapField s_pointFields[] = {
+	B3_FIELD( b3ManifoldPoint, anchorA ),		B3_FIELD( b3ManifoldPoint, anchorB ),
+	B3_FIELD( b3ManifoldPoint, separation ),	B3_FIELD( b3ManifoldPoint, normalImpulse ),
+	B3_FIELD( b3ManifoldPoint, totalNormalImpulse ), B3_FIELD( b3ManifoldPoint, normalVelocity ),
+	B3_FIELD( b3ManifoldPoint, baseSeparation ), B3_FIELD( b3ManifoldPoint, featureId ),
+	B3_FIELD( b3ManifoldPoint, triangleIndex ), B3_FIELD( b3ManifoldPoint, persisted ),
+	B3_FIELD( b3ManifoldPoint, triangleFeature ), B3_FIELD( b3ManifoldPoint, meshFlags ),
+};
+
+static void b3SnapNameFieldsAt( b3RecBuffer* buf, int base, const char* owner, const b3SnapField* fields, int count )
+{
+	for ( int i = 0; i < count; ++i )
+	{
+		b3SnapNameAt( buf, base + fields[i].offset, "%s.%s", owner, fields[i].name );
+	}
+}
+
+// Name the fields of the struct about to be written, owned by what the format says
+#define b3SnapNameFields( buf, fields, ... )                                                                                     \
+	do                                                                                                                           \
+	{                                                                                                                            \
+		if ( ( buf )->trace != NULL )                                                                                            \
+		{                                                                                                                        \
+			char owner[B3_SNAP_NAME_LENGTH / 2];                                                                                 \
+			snprintf( owner, sizeof( owner ), __VA_ARGS__ );                                                                     \
+			b3SnapNameFieldsAt( buf, ( buf )->size, owner, fields, (int)( sizeof( fields ) / sizeof( ( fields )[0] ) ) );        \
+		}                                                                                                                        \
+	}                                                                                                                            \
+	while ( 0 )
 
 // Bounds check before allocating from image
 static bool b3SnapCheckCount( const b3SnapReader* r, int count, int memSize, int minStreamBytes )
@@ -414,7 +532,7 @@ static void b3ZeroContactCachePadding( b3ContactCache* cache )
 	B3_ZERO_TAIL( &cache->simplexCache, b3SimplexCache, indexB );
 }
 
-static void b3SerManifolds( b3RecBuffer* buf, const b3Manifold* manifolds, int count )
+static void b3SerManifolds( b3RecBuffer* buf, int contactId, const b3Manifold* manifolds, int count )
 {
 	for ( int i = 0; i < count; ++i )
 	{
@@ -422,7 +540,16 @@ static void b3SerManifolds( b3RecBuffer* buf, const b3Manifold* manifolds, int c
 		for ( int k = 0; k < B3_MAX_MANIFOLD_POINTS; ++k )
 		{
 			B3_ZERO_TAIL( &m.points[k], b3ManifoldPoint, meshFlags );
+			if ( buf->trace != NULL )
+			{
+				char owner[B3_SNAP_NAME_LENGTH / 2];
+				snprintf( owner, sizeof( owner ), "contact %d manifold %d point %d", contactId, i, k );
+				const int pointBase = buf->size + (int)offsetof( b3Manifold, points ) + k * (int)sizeof( b3ManifoldPoint );
+				b3SnapNameFieldsAt( buf, pointBase, owner, s_pointFields,
+									(int)( sizeof( s_pointFields ) / sizeof( s_pointFields[0] ) ) );
+			}
 		}
+		b3SnapNameFields( buf, s_manifoldFields, "contact %d manifold %d", contactId, i );
 		b3SnapW_Bytes( buf, &m, (int)sizeof( b3Manifold ) );
 	}
 }
@@ -500,6 +627,7 @@ static void b3SerJointSims( b3RecBuffer* buf, const b3JointSim* data, int count 
 			case b3_wheelJoint: B3_ZERO_TAIL( &js.wheelJoint, b3WheelJoint, enableSteeringMotor ); break;
 			default: break;
 		}
+		b3SnapName( buf, "joint %d sim", js.jointId );
 		b3SnapW_Bytes( buf, &js, (int)sizeof( b3JointSim ) );
 	}
 }
@@ -522,6 +650,8 @@ static void b3SerContactSpecs( b3RecBuffer* buf, const b3ContactSpec* data, int 
 // Solver set: setIndex + 4 arrays (note: contactIndices is int array, not contactSims)
 static void b3SerSolverSet( b3RecBuffer* buf, const b3SolverSet* set )
 {
+	const int s = set->setIndex;
+	b3SnapName( buf, "solver set %d index and body count", s );
 	b3SnapW_I32( buf, set->setIndex );
 	b3SnapW_I32( buf, set->bodySims.count );
 	for ( int i = 0; i < set->bodySims.count; ++i )
@@ -537,11 +667,22 @@ static void b3SerSolverSet( b3RecBuffer* buf, const b3SolverSet* set )
 			memset( (uint8_t*)&sim.bodyId + sizeof( sim.bodyId ), 0,
 					sizeof( b3BodySim ) - offsetof( b3BodySim, bodyId ) - sizeof( sim.bodyId ) );
 		}
+		b3SnapNameFields( buf, s_bodySimFields, "body %d sim", sim.bodyId );
 		b3SnapW_Bytes( buf, &sim, (int)sizeof( b3BodySim ) );
 	}
-	b3SerPodArray( buf, set->bodyStates );
+	b3SnapName( buf, "solver set %d body state count", s );
+	b3SnapW_I32( buf, set->bodyStates.count );
+	for ( int i = 0; i < set->bodyStates.count; ++i )
+	{
+		// The awake set's states are in step with its sims, the only set that has any
+		b3SnapNameFields( buf, s_bodyStateFields, "body %d state", i < set->bodySims.count ? set->bodySims.data[i].bodyId : -1 );
+		b3SnapW_Bytes( buf, set->bodyStates.data + i, (int)sizeof( b3BodyState ) );
+	}
+	b3SnapName( buf, "solver set %d joint count", s );
 	b3SerJointSims( buf, set->jointSims.data, set->jointSims.count );
+	b3SnapName( buf, "solver set %d contacts", s );
 	b3SerPodArray( buf, set->contactIndices );
+	b3SnapName( buf, "solver set %d islands", s );
 	b3SerPodArray( buf, set->islandSims );
 }
 
@@ -603,14 +744,18 @@ static void b3DesNames( b3SnapReader* r, b3NameCache* cache )
 }
 
 // Graph color: bodySet (non-overflow only) + jointSims + convexContacts + contacts
-static void b3SerGraphColor( b3RecBuffer* buf, const b3GraphColor* color, bool isOverflow )
+static void b3SerGraphColor( b3RecBuffer* buf, const b3GraphColor* color, int index, bool isOverflow )
 {
 	if ( !isOverflow )
 	{
+		b3SnapName( buf, "graph color %d bodies", index );
 		b3SerBitSet( buf, &color->bodySet );
 	}
+	b3SnapName( buf, "graph color %d joint count", index );
 	b3SerJointSims( buf, color->jointSims.data, color->jointSims.count );
+	b3SnapName( buf, "graph color %d convex contacts", index );
 	b3SerPodArray( buf, color->convexContacts );
+	b3SnapName( buf, "graph color %d mesh contacts", index );
 	b3SerContactSpecs( buf, color->contacts.data, color->contacts.count );
 	// wideConstraints / manifoldConstraints / contactConstraints are transient, not serialized
 }
@@ -640,8 +785,11 @@ static void b3SerWorldConfig( b3RecBuffer* buf, const b3World* world )
 	b3SnapW_Bytes( buf, &world->contactHertz, sizeof( float ) );
 	b3SnapW_Bytes( buf, &world->contactDampingRatio, sizeof( float ) );
 	b3SnapW_Bytes( buf, &world->contactRecycleDistance, sizeof( float ) );
+	b3SnapName( buf, "world.stepIndex" );
 	b3SnapW_Bytes( buf, &world->stepIndex, sizeof( uint64_t ) );
+	b3SnapName( buf, "world.splitIslandId" );
 	b3SnapW_I32( buf, world->splitIslandId );
+	b3SnapName( buf, "world step size, event index, compound count, capacity and flags" );
 	b3SnapW_Bytes( buf, &world->inv_h, sizeof( float ) );
 	b3SnapW_Bytes( buf, &world->inv_dt, sizeof( float ) );
 	b3SnapW_I32( buf, world->endEventArrayIndex );
@@ -691,10 +839,12 @@ static void b3DesWorldConfig( b3SnapReader* r, b3World* world )
 static void b3SerShapes( b3RecBuffer* buf, b3World* world, b3Recording* rec )
 {
 	int count = world->shapes.count;
+	b3SnapName( buf, "shape count" );
 	b3SnapW_I32( buf, count );
 
 	for ( int i = 0; i < count; ++i )
 	{
+		b3SnapName( buf, "shape %d", i );
 		b3Shape shape = world->shapes.data[i];
 		bool isLive = ( shape.id == i );
 
@@ -713,6 +863,7 @@ static void b3SerShapes( b3RecBuffer* buf, b3World* world, b3Recording* rec )
 		memset( (uint8_t*)&shape.flags + sizeof( shape.flags ), 0,
 				sizeof( b3Shape ) - offsetof( b3Shape, flags ) - sizeof( shape.flags ) );
 		b3SnapW_Bytes( buf, &shape, sizeof( b3Shape ) );
+		b3SnapName( buf, "shape %d materials and geometry", i );
 
 		if ( !isLive )
 		{
@@ -1002,6 +1153,7 @@ static void b3DesShapes( b3SnapReader* r, b3World* world, b3RecReader* rdr )
 static void b3SerContacts( b3RecBuffer* buf, b3World* world )
 {
 	int count = world->contacts.count;
+	b3SnapName( buf, "contact count" );
 	b3SnapW_I32( buf, count );
 
 	for ( int i = 0; i < count; ++i )
@@ -1038,7 +1190,9 @@ static void b3SerContacts( b3RecBuffer* buf, b3World* world )
 			memset( (uint8_t*)&copy.generation + sizeof( copy.generation ), 0,
 					sizeof( b3Contact ) - offsetof( b3Contact, generation ) - sizeof( copy.generation ) );
 		}
+		b3SnapNameFields( buf, s_contactFields, "contact %d", i );
 		b3SnapW_Bytes( buf, &copy, sizeof( b3Contact ) );
+		b3SnapName( buf, "contact %d manifold count", i );
 
 		if ( !isLive )
 		{
@@ -1052,15 +1206,17 @@ static void b3SerContacts( b3RecBuffer* buf, b3World* world )
 		b3SnapW_I32( buf, c->manifoldCount );
 		if ( c->manifoldCount > 0 && c->manifolds != NULL )
 		{
-			b3SerManifolds( buf, c->manifolds, c->manifoldCount );
+			b3SerManifolds( buf, i, c->manifolds, c->manifoldCount );
 		}
 
 		// Mesh triangleCache
 		if ( c->flags & b3_simMeshContact )
 		{
+			b3SnapName( buf, "contact %d triangle count", i );
 			b3SnapW_I32( buf, c->meshContact.triangleCache.count );
 			for ( int k = 0; k < c->meshContact.triangleCache.count; ++k )
 			{
+				b3SnapName( buf, "contact %d triangle cache %d", i, k );
 				b3TriangleCache tc = c->meshContact.triangleCache.data[k];
 				b3ZeroContactCachePadding( &tc.cache );
 				b3SnapW_Bytes( buf, &tc, (int)sizeof( b3TriangleCache ) );
@@ -1228,21 +1384,30 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 #if defined( BOX3D_DOUBLE_PRECISION )
 	hdr.flags |= B3_SNAP_FLAG_DOUBLE_PRECISION;
 #endif
+	b3SnapName( buf, "image header" );
 	b3SnapW_Bytes( buf, &hdr, (int)sizeof( hdr ) );
 
 	// World scalars
+	b3SnapName( buf, "world gravity, thresholds and contact tuning" );
 	b3SerWorldConfig( buf, world );
 
 	// 6 id pools (Box3D has no chainIdPool)
+	b3SnapName( buf, "free body ids" );
 	b3SerIdPool( buf, &world->bodyIdPool );
+	b3SnapName( buf, "free shape ids" );
 	b3SerIdPool( buf, &world->shapeIdPool );
+	b3SnapName( buf, "free contact ids" );
 	b3SerIdPool( buf, &world->contactIdPool );
+	b3SnapName( buf, "free joint ids" );
 	b3SerIdPool( buf, &world->jointIdPool );
+	b3SnapName( buf, "free island ids" );
 	b3SerIdPool( buf, &world->islandIdPool );
+	b3SnapName( buf, "free solver set ids" );
 	b3SerIdPool( buf, &world->solverSetIdPool );
 
 	// Solver sets
 	int setCount = b3GetSolverSetCount( world );
+	b3SnapName( buf, "solver set count" );
 	b3SnapW_I32( buf, setCount );
 	for ( int i = 0; i < setCount; ++i )
 	{
@@ -1252,9 +1417,11 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 	// Sparse body array (userData is host wiring, zero it + trailing padding on the copy)
 	{
 		int bodyCount = world->bodies.count;
+		b3SnapName( buf, "body count" );
 		b3SnapW_I32( buf, bodyCount );
 		for ( int i = 0; i < bodyCount; ++i )
 		{
+			b3SnapNameFields( buf, s_bodyFields, "body %d", i );
 			b3Body elem = world->bodies.data[i];
 			elem.userData = NULL;
 			elem.bodyMoveIndex = B3_NULL_INDEX;
@@ -1270,7 +1437,13 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 	// Shape sparse array with geometry interning
 	b3SerShapes( buf, world, rec );
 
-	b3SerPodArray( buf, world->fatAABBs );
+	b3SnapName( buf, "shape bounds count" );
+	b3SnapW_I32( buf, world->fatAABBs.count );
+	for ( int i = 0; i < world->fatAABBs.count; ++i )
+	{
+		b3SnapName( buf, "shape %d bounds", i );
+		b3SnapW_Bytes( buf, world->fatAABBs.data + i, (int)sizeof( *world->fatAABBs.data ) );
+	}
 
 	// Contact sparse array with manifold and mesh triangleCache
 	b3SerContacts( buf, world );
@@ -1278,9 +1451,11 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 	// Joint sparse array (userData + trailing padding scrubbed)
 	{
 		int jointCount = world->joints.count;
+		b3SnapName( buf, "joint count" );
 		b3SnapW_I32( buf, jointCount );
 		for ( int i = 0; i < jointCount; ++i )
 		{
+			b3SnapName( buf, "joint %d", i );
 			b3Joint elem = world->joints.data[i];
 			elem.userData = NULL;
 			if ( sizeof( b3Joint ) > offsetof( b3Joint, collideConnected ) + sizeof( elem.collideConnected ) )
@@ -1295,9 +1470,11 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 	// Sensors: shapeId + 3 inner arrays each
 	{
 		int sensorCount = world->sensors.count;
+		b3SnapName( buf, "sensor count" );
 		b3SnapW_I32( buf, sensorCount );
 		for ( int i = 0; i < sensorCount; ++i )
 		{
+			b3SnapName( buf, "sensor %d", i );
 			b3Sensor* s = world->sensors.data + i;
 			b3SnapW_I32( buf, s->shapeId );
 			b3SerVisitors( buf, s->hits.data, s->hits.count );
@@ -1309,9 +1486,11 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 	// Islands: 4 scalars + 3 inner arrays each
 	{
 		int islandCount = world->islands.count;
+		b3SnapName( buf, "island count" );
 		b3SnapW_I32( buf, islandCount );
 		for ( int i = 0; i < islandCount; ++i )
 		{
+			b3SnapName( buf, "island %d", i );
 			b3Island* island = world->islands.data + i;
 			b3SnapW_I32( buf, island->setIndex );
 			b3SnapW_I32( buf, island->localIndex );
@@ -1327,17 +1506,20 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 	b3BroadPhase* bp = &world->broadPhase;
 	for ( int t = 0; t < b3_bodyTypeCount; ++t )
 	{
+		b3SnapName( buf, "broad phase tree %d", t );
 		b3SerTree( buf, &bp->trees[t] );
 	}
+	b3SnapName( buf, "broad phase pairs" );
 	b3SerHashSet( buf, &bp->pairSet );
 
 	// Constraint graph
 	b3ConstraintGraph* graph = &world->constraintGraph;
 	for ( int c = 0; c < B3_GRAPH_COLOR_COUNT; ++c )
 	{
-		b3SerGraphColor( buf, &graph->colors[c], c == B3_OVERFLOW_INDEX );
+		b3SerGraphColor( buf, &graph->colors[c], c, c == B3_OVERFLOW_INDEX );
 	}
 
+	b3SnapName( buf, "names" );
 	b3SerNames( buf, &world->names );
 
 	return buf->size - startSize;
