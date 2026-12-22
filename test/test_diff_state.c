@@ -718,13 +718,13 @@ static int SnapshotRecordsNameWhatDiffersTest( void )
 
 	float* changed[4] = {
 		&w->contacts.data[contactId].manifolds[0].points[2].normalImpulse,
-		&awake->bodySims.data[body->localIndex].center0.y,
+		&awake->bodySims.data[body->localIndex].localCenter.y,
 		&awake->bodyStates.data[body->localIndex].angularVelocity.z,
 		&body->sleepTime,
 	};
 	char expected[4][64];
 	snprintf( expected[0], 64, "contact %d manifold 0 point 2.normalImpulse", contactId );
-	snprintf( expected[1], 64, "body %d sim.center0", bodyIndex );
+	snprintf( expected[1], 64, "body %d sim.localCenter", bodyIndex );
 	snprintf( expected[2], 64, "body %d state.angularVelocity", bodyIndex );
 	snprintf( expected[3], 64, "body %d.sleepTime", bodyIndex );
 
