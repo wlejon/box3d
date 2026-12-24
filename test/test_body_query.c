@@ -565,6 +565,36 @@ static int MoverSeparated( void )
 	return 0;
 }
 
+// The point given with a plane is on the shape's surface, whatever the shape: a round one's too.
+static int MoverPointOnSurface( void )
+{
+	b3BodyId bodyId;
+	b3WorldId worldId = CreateQueryWorld( &bodyId );
+
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3Sphere sphere = { { 0.0f, 0.0f, 0.0f }, 0.5f };
+	b3CreateSphereShape( bodyId, &shapeDef, &sphere );
+	b3Capsule capsule = { { 4.0f, -1.0f, 0.0f }, { 4.0f, 1.0f, 0.0f }, 0.25f };
+	b3CreateCapsuleShape( bodyId, &shapeDef, &capsule );
+
+	b3WorldTransform bodyTransform = IdentityAt( 0.0f, 0.0f, 0.0f );
+	b3BodyPlaneResult planes[4];
+
+	b3Capsule above = { { -0.3f, 0.6f, 0.0f }, { 0.3f, 0.6f, 0.0f }, 0.2f };
+	int count = b3Body_CollideMover( bodyId, planes, 4, (b3Pos){ 0.0f, 0.0f, 0.0f }, &above, b3DefaultQueryFilter(), bodyTransform );
+	ENSURE( count == 1 );
+	ENSURE_SMALL( planes[0].result.point.x, 1e-4f );
+	ENSURE_SMALL( planes[0].result.point.y - 0.5f, 1e-4f );
+
+	b3Capsule beside = { { 4.4f, 0.0f, -0.3f }, { 4.4f, 0.0f, 0.3f }, 0.2f };
+	count = b3Body_CollideMover( bodyId, planes, 4, (b3Pos){ 0.0f, 0.0f, 0.0f }, &beside, b3DefaultQueryFilter(), bodyTransform );
+	ENSURE( count == 1 );
+	ENSURE_SMALL( planes[0].result.point.x - 4.25f, 1e-4f );
+
+	b3DestroyWorld( worldId );
+	return 0;
+}
+
 static int MoverRotatedBody( void )
 {
 	b3BodyId bodyId;
@@ -1049,6 +1079,7 @@ int BodyQueryTest( void )
 
 	RUN_SUBTEST( MoverTouchesBox );
 	RUN_SUBTEST( MoverSeparated );
+	RUN_SUBTEST( MoverPointOnSurface );
 	RUN_SUBTEST( MoverRotatedBody );
 	RUN_SUBTEST( MoverCapacity );
 	RUN_SUBTEST( MoverTOIHitsBox );
